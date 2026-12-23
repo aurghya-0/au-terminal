@@ -71,7 +71,7 @@ pub struct Pen {
 }
 
 /// One cell of the grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell {
     /// The character in this cell; a space for empty cells.
     pub ch: char,
@@ -81,6 +81,8 @@ pub struct Cell {
     /// True for the right half of a wide character (drawn as part of the
     /// leading cell, never on its own).
     pub wide_tail: bool,
+    /// Zero-width characters (combining marks) attached to `ch`.
+    pub extra: Option<Box<String>>,
 }
 
 impl Default for Cell {
@@ -91,6 +93,7 @@ impl Default for Cell {
             bg: Color::Default,
             attrs: Attrs::default(),
             wide_tail: false,
+            extra: None,
         }
     }
 }
@@ -112,6 +115,18 @@ impl Cell {
             bg: pen.bg,
             attrs: pen.attrs,
             wide_tail: false,
+            extra: None,
+        }
+    }
+
+    /// Appends a zero-width character to this cell.
+    pub(crate) fn push_extra(&mut self, ch: char) {
+        if let Some(extra) = &mut self.extra {
+            extra.push(ch);
+        } else {
+            let mut extra = String::new();
+            extra.push(ch);
+            self.extra = Some(Box::new(extra));
         }
     }
 }

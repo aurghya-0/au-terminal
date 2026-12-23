@@ -299,7 +299,10 @@ impl Perform for Terminal {
                 self.after_scroll(scrolled);
             }
             0x0D => self.active_mut().carriage_return(),
-            // BEL and the charset shifts are ignored for now.
+            // SO/SI switch between the G1 and G0 charsets.
+            0x0E => self.active_mut().shift_charset(1),
+            0x0F => self.active_mut().shift_charset(0),
+            // BEL is ignored for now.
             _ => {}
         }
     }
@@ -390,6 +393,10 @@ impl Perform for Terminal {
             'l' => self.set_modes(&values, false, private),
             's' => self.active_mut().save_cursor(),
             'u' => self.active_mut().restore_cursor(),
+            'g' => match raw(0) {
+                3 => self.active_mut().clear_all_tab_stops(),
+                _ => self.active_mut().clear_tab_stop(),
+            },
             'n' => self.device_status(raw(0)),
             'c' if private.is_none() => self.responses.extend_from_slice(b"\x1b[?6c"),
             _ => {}
@@ -412,9 +419,12 @@ impl Perform for Terminal {
                 self.after_scroll(scrolled);
                 self.active_mut().carriage_return();
             }
+            (None, b'H') => self.active_mut().set_tab_stop(),
             (None, b'M') => self.active_mut().reverse_index(),
             (None, b'c') => self.reset(),
             (Some(b'#'), b'8') => self.alignment_test(),
+            (Some(b'('), designator) => self.active_mut().designate_charset(0, designator),
+            (Some(b')'), designator) => self.active_mut().designate_charset(1, designator),
             _ => {}
         }
     }

@@ -1,0 +1,2 @@
+#! size=20x3
+A\tB\r\n\e[2;5H\eHC\tD\r\n\e[3gE\tF

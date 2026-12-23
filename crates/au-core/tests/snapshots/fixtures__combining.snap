@@ -1,0 +1,7 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+éx
+cursor: 0;2
+scrollback: 0

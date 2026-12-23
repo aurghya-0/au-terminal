@@ -77,6 +77,16 @@ struct SavedCursor {
     wrap_pending: bool,
 }
 
+/// Character set designated into a G slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Charset {
+    /// Plain US-ASCII.
+    #[default]
+    Ascii,
+    /// DEC Special Graphics (line drawing).
+    SpecialGraphics,
+}
+
 /// A full terminal screen.
 #[derive(Debug)]
 pub struct Screen {
@@ -92,6 +102,12 @@ pub struct Screen {
     /// The last written cell is at the margin; the next printable character
     /// wraps first. This is how xterm delays the wrap.
     wrap_pending: bool,
+    /// One entry per column: whether a tab stop is set there.
+    tabs: Vec<bool>,
+    /// Whether G0/G1 are line-drawing or ASCII, and which one is active.
+    g0: Charset,
+    g1: Charset,
+    gl: u8,
 }
 
 impl Screen {
@@ -110,6 +126,10 @@ impl Screen {
             scroll_bottom: rows - 1,
             modes: Modes::default(),
             wrap_pending: false,
+            tabs: default_tabs(cols),
+            g0: Charset::Ascii,
+            g1: Charset::Ascii,
+            gl: 0,
         }
     }
 
@@ -172,7 +192,7 @@ impl Screen {
         for row in 0..rows.min(self.rows) {
             for col in 0..cols.min(self.cols) {
                 cells[usize::from(row) * usize::from(cols) + usize::from(col)] =
-                    self.cells[self.index(row, col)];
+                    self.cells[self.index(row, col)].clone();
             }
         }
         self.cols = cols;
@@ -183,6 +203,13 @@ impl Screen {
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.wrap_pending = false;
+        // Tab stops default to every 8 columns; resizing keeps existing ones
+        // and adds defaults for new columns.
+        let old = self.tabs.len();
+        self.tabs.resize(usize::from(cols), false);
+        for (col, stop) in self.tabs.iter_mut().enumerate().skip(old) {
+            *stop = col % 8 == 0;
+        }
         // Truncation can split a wide character at the right edge.
         for row in 0..rows {
             self.sanitize_row(row);
@@ -219,7 +246,7 @@ impl Screen {
 
     fn clear_row(&mut self, row: u16) {
         let range = self.row_range(row);
-        self.cells[range].fill(Cell::default());
+        self.fill_blank(range);
     }
 
     /// Clears the whole glyph covering `col`: for half of a wide character
@@ -271,20 +298,42 @@ impl Screen {
     }
 
     pub(crate) fn tab(&mut self) {
-        let next = (usize::from(self.cursor.col) / 8 + 1) * 8;
-        let next = u16::try_from(next).unwrap_or(u16::MAX);
-        self.cursor.col = next.min(self.cols - 1);
+        let start = usize::from(self.cursor.col) + 1;
+        let next = (start..self.tabs.len())
+            .find(|&col| self.tabs[col])
+            .map_or(self.cols - 1, |col| u16::try_from(col).unwrap_or(u16::MAX));
+        self.cursor.col = next;
         self.wrap_pending = false;
     }
 
     pub(crate) fn back_tab(&mut self) {
-        let prev = if self.cursor.col == 0 {
-            0
-        } else {
-            ((self.cursor.col - 1) / 8) * 8
-        };
+        let start = usize::from(self.cursor.col);
+        let prev = (0..start)
+            .rfind(|&col| self.tabs[col])
+            .map_or(0, |col| u16::try_from(col).unwrap_or(0));
         self.cursor.col = prev;
         self.wrap_pending = false;
+    }
+
+    /// Sets a tab stop at the cursor (`HTS`).
+    pub(crate) fn set_tab_stop(&mut self) {
+        let col = usize::from(self.cursor.col);
+        if let Some(stop) = self.tabs.get_mut(col) {
+            *stop = true;
+        }
+    }
+
+    /// Clears the tab stop at the cursor (`TBC 0`).
+    pub(crate) fn clear_tab_stop(&mut self) {
+        let col = usize::from(self.cursor.col);
+        if let Some(stop) = self.tabs.get_mut(col) {
+            *stop = false;
+        }
+    }
+
+    /// Clears every tab stop (`TBC 3`).
+    pub(crate) fn clear_all_tab_stops(&mut self) {
+        self.tabs.fill(false);
     }
 
     pub(crate) fn move_up(&mut self, n: u16) {
@@ -350,6 +399,51 @@ impl Screen {
         self.wrap_pending = self.saved.wrap_pending;
     }
 
+    // ---- charsets --------------------------------------------------------
+
+    /// Designates a charset into G0 or G1 (`ESC ( x` / `ESC ) x`).
+    pub(crate) fn designate_charset(&mut self, slot: u8, designator: u8) {
+        let charset = match designator {
+            b'0' => Charset::SpecialGraphics,
+            _ => Charset::Ascii,
+        };
+        match slot {
+            0 => self.g0 = charset,
+            1 => self.g1 = charset,
+            _ => {}
+        }
+    }
+
+    /// Selects G0 or G1 as the active charset (`SI`/`SO`).
+    pub(crate) fn shift_charset(&mut self, gl: u8) {
+        self.gl = gl;
+    }
+
+    /// Maps a character through the active charset.
+    fn translate(&self, ch: char) -> char {
+        let active = if self.gl == 1 { self.g1 } else { self.g0 };
+        match active {
+            Charset::Ascii => ch,
+            Charset::SpecialGraphics => special_graphics(ch),
+        }
+    }
+
+    // ---- background color erase ------------------------------------------
+
+    /// A blank cell styled with the current background (BCE).
+    fn blank(&self) -> Cell {
+        Cell {
+            bg: self.pen.bg,
+            ..Cell::default()
+        }
+    }
+
+    /// Fills `range` with background-erased blanks.
+    fn fill_blank(&mut self, range: std::ops::Range<usize>) {
+        let blank = self.blank();
+        self.cells[range].fill(blank);
+    }
+
     // ---- writing ---------------------------------------------------------
 
     /// Writes one printable character at the cursor.
@@ -357,9 +451,10 @@ impl Screen {
     /// Returns the row that scrolled off the top, if any, so the caller can
     /// move it to scrollback.
     pub(crate) fn put_char(&mut self, ch: char, autowrap: bool) -> Option<Vec<Cell>> {
+        let ch = self.translate(ch);
         let width = ch.width().unwrap_or(0);
         if width == 0 {
-            // Combining marks are not attached yet (M2 follow-up).
+            self.append_combining(ch);
             return None;
         }
         let mut scrolled = None;
@@ -409,6 +504,23 @@ impl Screen {
         scrolled
     }
 
+    /// Attaches a zero-width character (combining mark) to the cell before
+    /// the cursor, which is where the base character was written.
+    fn append_combining(&mut self, ch: char) {
+        let (row, col) = if self.cursor.col > 0 {
+            (self.cursor.row, self.cursor.col - 1)
+        } else if self.cursor.row > 0 {
+            (self.cursor.row - 1, self.cols - 1)
+        } else {
+            return;
+        };
+        let mut index = self.index(row, col);
+        if self.cells[index].wide_tail && col > 0 {
+            index -= 1;
+        }
+        self.cells[index].push_extra(ch);
+    }
+
     /// Moves down one line, scrolling at the bottom margin.
     pub(crate) fn line_feed(&mut self) -> Option<Vec<Cell>> {
         self.wrap_pending = false;
@@ -449,10 +561,10 @@ impl Screen {
         } else {
             None
         };
+        let blank = self.blank();
         for _ in 0..n {
-            self.cells
-                .copy_within((top + 1) * cols..(bottom + 1) * cols, top * cols);
-            self.cells[bottom * cols..(bottom + 1) * cols].fill(Cell::default());
+            self.cells[top * cols..(bottom + 1) * cols].rotate_left(cols);
+            self.cells[bottom * cols..(bottom + 1) * cols].fill(blank.clone());
         }
         leaving
     }
@@ -464,10 +576,10 @@ impl Screen {
         let cols = usize::from(self.cols);
         let top = usize::from(self.scroll_top);
         let bottom = usize::from(self.scroll_bottom);
+        let blank = self.blank();
         for _ in 0..n {
-            self.cells
-                .copy_within(top * cols..bottom * cols, (top + 1) * cols);
-            self.cells[top * cols..(top + 1) * cols].fill(Cell::default());
+            self.cells[top * cols..(bottom + 1) * cols].rotate_right(cols);
+            self.cells[top * cols..(top + 1) * cols].fill(blank.clone());
         }
     }
 
@@ -479,9 +591,9 @@ impl Screen {
         let col = usize::from(self.cursor.col);
         let n = usize::from(n).max(1).min(cols - col);
         let start = self.index(self.cursor.row, 0);
-        self.cells
-            .copy_within(start + col..start + cols - n, start + col + n);
-        self.cells[start + col..start + col + n].fill(Cell::default());
+        let col_start = start + col;
+        self.cells[col_start..start + cols].rotate_right(n);
+        self.fill_blank(col_start..col_start + n);
         let row = self.cursor.row;
         self.sanitize_row(row);
     }
@@ -492,9 +604,9 @@ impl Screen {
         let col = usize::from(self.cursor.col);
         let n = usize::from(n).max(1).min(cols - col);
         let start = self.index(self.cursor.row, 0);
-        self.cells
-            .copy_within(start + col + n..start + cols, start + col);
-        self.cells[start + cols - n..start + cols].fill(Cell::default());
+        let col_start = start + col;
+        self.cells[col_start..start + cols].rotate_left(n);
+        self.fill_blank(start + cols - n..start + cols);
         let row = self.cursor.row;
         self.sanitize_row(row);
     }
@@ -504,7 +616,7 @@ impl Screen {
         let col = usize::from(self.cursor.col);
         let n = usize::from(n).max(1).min(usize::from(self.cols) - col);
         let start = self.index(self.cursor.row, 0) + col;
-        self.cells[start..start + n].fill(Cell::default());
+        self.fill_blank(start..start + n);
         let row = self.cursor.row;
         self.sanitize_row(row);
     }
@@ -521,9 +633,8 @@ impl Screen {
             .min(usize::from(self.scroll_bottom - row + 1));
         let start = self.index(row, 0);
         let end = self.index(self.scroll_bottom + 1, 0);
-        self.cells
-            .copy_within(start..end - n * cols, start + n * cols);
-        self.cells[start..start + n * cols].fill(Cell::default());
+        self.cells[start..end].rotate_right(n * cols);
+        self.fill_blank(start..start + n * cols);
     }
 
     /// Deletes `n` lines at the cursor row inside the scroll region.
@@ -538,8 +649,8 @@ impl Screen {
             .min(usize::from(self.scroll_bottom - row + 1));
         let start = self.index(row, 0);
         let end = self.index(self.scroll_bottom + 1, 0);
-        self.cells.copy_within(start + n * cols..end, start);
-        self.cells[end - n * cols..end].fill(Cell::default());
+        self.cells[start..end].rotate_left(n * cols);
+        self.fill_blank(end - n * cols..end);
     }
 
     // ---- erasing ---------------------------------------------------------
@@ -550,10 +661,11 @@ impl Screen {
         let col = usize::from(self.cursor.col);
         let cols = usize::from(self.cols);
         let start = self.index(row, 0);
+        let blank = self.blank();
         match mode {
-            0 => self.cells[start + col..start + cols].fill(Cell::default()),
-            1 => self.cells[start..=start + col].fill(Cell::default()),
-            2 => self.cells[start..start + cols].fill(Cell::default()),
+            0 => self.cells[start + col..start + cols].fill(blank),
+            1 => self.cells[start..=start + col].fill(blank),
+            2 => self.cells[start..start + cols].fill(blank),
             _ => {}
         }
         self.sanitize_row(row);
@@ -579,11 +691,11 @@ impl Screen {
                 false
             }
             2 => {
-                self.cells.fill(Cell::default());
+                self.fill_blank(0..self.cells.len());
                 false
             }
             3 => {
-                self.cells.fill(Cell::default());
+                self.fill_blank(0..self.cells.len());
                 true
             }
             _ => false,
@@ -601,6 +713,9 @@ impl Screen {
                 let cell = self.cell(row, col);
                 if !cell.wide_tail {
                     out.push(cell.ch);
+                    if let Some(extra) = &cell.extra {
+                        out.push_str(extra);
+                    }
                 }
             }
             while out.ends_with(' ') {
@@ -634,6 +749,50 @@ impl Screen {
 /// A cell that starts a wide (2-column) character.
 fn is_wide_lead(cell: &Cell) -> bool {
     !cell.wide_tail && cell.ch.width() == Some(2)
+}
+
+/// Default tab stops: one every 8 columns.
+fn default_tabs(cols: u16) -> Vec<bool> {
+    (0..cols).map(|col| col % 8 == 0).collect()
+}
+
+/// Maps an ASCII character through the DEC Special Graphics charset (line
+/// drawing), leaving unmapped characters alone.
+fn special_graphics(ch: char) -> char {
+    match ch {
+        '`' => '◆',
+        'a' => '▒',
+        'b' => '␉',
+        'c' => '␌',
+        'd' => '␍',
+        'e' => '␊',
+        'f' => '°',
+        'g' => '±',
+        'h' => '␤',
+        'i' => '␋',
+        'j' => '┘',
+        'k' => '┐',
+        'l' => '┌',
+        'm' => '└',
+        'n' => '┼',
+        'o' => '⎺',
+        'p' => '⎻',
+        'q' => '─',
+        'r' => '⎼',
+        's' => '⎽',
+        't' => '├',
+        'u' => '┤',
+        'v' => '┴',
+        'w' => '┬',
+        'x' => '│',
+        'y' => '≤',
+        'z' => '≥',
+        '{' => 'π',
+        '|' => '≠',
+        '}' => '£',
+        '~' => '·',
+        other => other,
+    }
 }
 
 #[cfg(test)]

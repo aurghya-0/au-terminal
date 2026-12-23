@@ -12,10 +12,10 @@ behavior; this table is the human-readable index.
 |---|---|---|
 | `BEL` (0x07) | Bell | partial (ignored, no audio/visual bell yet) |
 | `BS` (0x08) | Backspace | supported |
-| `HT` (0x09) | Tab | supported (fixed 8-column stops) |
+| `HT` (0x09) | Tab | supported (stops every 8, settable via `HTS`/`TBC`) |
 | `LF`/`VT`/`FF` (0x0A-0x0C) | Line feed | supported |
 | `CR` (0x0D) | Carriage return | supported |
-| `SO`/`SI` | Charset shift | unsupported (no charset support) |
+| `SO`/`SI` | Charset shift (G1/G0) | supported (ASCII and DEC graphics) |
 | `ESC` (0x1B) | Escape | supported (parser) |
 
 ## Escape sequences (ESC)
@@ -26,6 +26,8 @@ behavior; this table is the human-readable index.
 | `ESC D` | Index | supported |
 | `ESC E` | Next line | supported |
 | `ESC M` | Reverse index | supported |
+| `ESC H` | Set tab stop (HTS) | supported |
+| `ESC ( x` / `ESC ) x` | Designate G0/G1 charset | supported (`0` DEC graphics, `B` ASCII) |
 | `ESC c` | Full reset (RIS) | supported |
 | `ESC # 8` | Screen alignment test (DECALN) | supported |
 
@@ -40,6 +42,7 @@ behavior; this table is the human-readable index.
 | `d` | Line position absolute | supported |
 | `` ` `` | Horizontal position absolute | supported |
 | `I` `Z` | Forward/backward tab | supported |
+| `g` | Tab clear (TBC 0/3) | supported |
 | `J` | Erase in display (0/1/2/3) | supported (`3` clears scrollback) |
 | `K` | Erase in line (0/1/2) | supported |
 | `X` | Erase characters | supported |
@@ -91,12 +94,20 @@ underline (`4:3`), blink (`5`), hidden (`8`), overline (`53`), underline color
 | 52 | Clipboard | unsupported (policy comes with M4/M5) |
 | 10, 11 | Foreground/background color query | unsupported |
 
+## Printing
+
+| Feature | Status |
+|---|---|
+| ASCII | supported |
+| Wide characters (CJK) | supported (wide cells are kept as intact pairs) |
+| Combining marks | supported (attached to the preceding cell) |
+| Emoji / multi-codepoint grapheme clusters | partial (rendered as the base char plus appended marks) |
+| DEC Special Graphics (line drawing) | supported |
+| Background color erase (BCE) | supported for erase/insert/scroll |
+
 ## Looking ahead (M2 remainder)
 
-- Combining marks and grapheme clusters (`unicode-segmentation`).
 - Reflow on resize (currently content is anchored top-left and truncated).
-- Background color erase (BCE) and proper `erase` fill with the current pen.
-- Tab stops set/cleared with `HTS`/`TBC`.
-- Charset designation (`ESC ( B` etc.).
+- Full grapheme clustering with `unicode-segmentation` (emoji ZWJ sequences).
 - `DECRQSS`, DCS payloads (currently consumed and ignored).
 - Selection state (M4) and OSC 8 hyperlink storage.
