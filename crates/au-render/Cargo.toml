@@ -1,10 +1,19 @@
 [package]
 name = "au-render"
-description = "wgpu renderer: glyph atlas, damage tracking, terminal drawing"
+description = "wgpu renderer: glyph atlas, damage tracking"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+
+[dependencies]
+au-core.workspace = true
+au-text.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
 
 [lints]
 workspace = true

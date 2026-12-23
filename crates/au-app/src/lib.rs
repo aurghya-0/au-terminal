@@ -1,24 +1,20 @@
 //! Application shell for au-terminal: winit event loop, windows and tabs.
 //!
-//! M1 wires a real shell to the window: the pty is spawned on `resumed`,
-//! output is drained through a bounded channel into the [`view::View`],
-//! keystrokes are forwarded, and closing the window kills the whole process
-//! tree.
-//!
-//! The view is a deliberate stopgap: `au-render` (M3) replaces it with the
-//! GPU renderer fed by `au-core` snapshots.
+//! The pty is spawned on `resumed`, its output is drained through a bounded
+//! channel into the [`au_core::Terminal`], keystrokes are forwarded back, and
+//! closing the window kills the whole process tree. The window is drawn by
+//! [`au_render::Renderer`].
 
 mod input;
-mod view;
 
 use std::sync::Arc;
 
 use au_core::{DEFAULT_SCROLLBACK, Terminal};
 use au_pty::{DEFAULT_CAPACITY, PtySize, Session, default_shell, spawn_reader_notifying};
+use au_render::Renderer;
 use crossbeam_channel::Receiver;
-use view::{CELL_HEIGHT, CELL_WIDTH, View};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
@@ -40,6 +36,9 @@ pub enum RunError {
     /// The window could not be created.
     #[error("failed to create window: {0}")]
     Window(#[from] winit::error::OsError),
+    /// The renderer could not be initialized.
+    #[error("renderer error: {0}")]
+    Render(#[from] au_render::RenderError),
     /// The shell could not be started.
     #[error("failed to start shell: {0}")]
     Shell(#[from] std::io::Error),
@@ -50,7 +49,7 @@ struct App {
     session: Option<Session>,
     output: Option<Receiver<Vec<u8>>>,
     terminal: Option<Terminal>,
-    view: Option<View>,
+    renderer: Option<Renderer>,
     modifiers: ModifiersState,
     proxy: EventLoopProxy<UserEvent>,
     fatal: Option<RunError>,
@@ -63,7 +62,7 @@ impl App {
             session: None,
             output: None,
             terminal: None,
-            view: None,
+            renderer: None,
             modifiers: ModifiersState::empty(),
             proxy,
             fatal: None,
@@ -84,7 +83,7 @@ impl App {
         Ok(())
     }
 
-    /// Moves everything queued in the pty channel into the terminal, and
+    /// Feeds everything queued in the pty channel into the terminal, and
     /// answers queries (cursor position, device attributes) that the
     /// terminal queued responses for.
     fn drain_output(&mut self) {
@@ -116,6 +115,21 @@ impl App {
         };
         if let Some(session) = &mut self.session {
             let _ = session.write_all(&bytes);
+        }
+    }
+
+    /// Applies the renderer's current grid size to the terminal and the pty.
+    fn sync_grid_size(&mut self) {
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let (cols, rows) = renderer.grid_size();
+        let size = PtySize::new(rows, cols);
+        if let Some(terminal) = &mut self.terminal {
+            terminal.resize(size.cols, size.rows);
+        }
+        if let Some(session) = &mut self.session {
+            let _ = session.resize(size);
         }
     }
 
@@ -153,19 +167,24 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
 
-        let view = View::new(&window);
-        let size = match &view {
-            Some(view) => PtySize::new(view.rows().max(1), view.cols().max(1)),
-            None => pty_size(window.inner_size()),
+        let size = window.inner_size();
+        let renderer = match Renderer::new(Arc::clone(&window), size.width, size.height) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                self.fatal = Some(err.into());
+                event_loop.exit();
+                return;
+            }
         };
-        self.terminal = Some(Terminal::new(size.cols, size.rows, DEFAULT_SCROLLBACK));
-        if let Err(err) = self.start_shell(size) {
+        let (cols, rows) = renderer.grid_size();
+        self.terminal = Some(Terminal::new(cols, rows, DEFAULT_SCROLLBACK));
+        self.renderer = Some(renderer);
+        if let Err(err) = self.start_shell(PtySize::new(rows, cols)) {
             self.fatal = Some(err);
             event_loop.exit();
             return;
         }
 
-        self.view = view;
         self.window = Some(window);
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -181,15 +200,12 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
-                if let Some(view) = &mut self.view {
-                    view.resize(size.width, size.height);
-                    let pty = PtySize::new(view.rows().max(1), view.cols().max(1));
-                    if let Some(terminal) = &mut self.terminal {
-                        terminal.resize(pty.cols, pty.rows);
-                    }
-                    if let Some(session) = &mut self.session {
-                        let _ = session.resize(pty);
-                    }
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.resize(size.width, size.height);
+                }
+                self.sync_grid_size();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -197,8 +213,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => self.send_key(&event),
             WindowEvent::RedrawRequested => {
-                if let (Some(view), Some(terminal)) = (&mut self.view, &self.terminal) {
-                    view.draw(terminal.screen());
+                if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &self.terminal) {
+                    renderer.draw(terminal.screen());
                 }
             }
             _ => {}
@@ -216,24 +232,12 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Converts a window size into a terminal size using the view's cell metrics.
-fn pty_size(pixels: PhysicalSize<u32>) -> PtySize {
-    PtySize::new(
-        cells(pixels.height / CELL_HEIGHT),
-        cells(pixels.width / CELL_WIDTH),
-    )
-}
-
-/// Clamps a cell count to at least one and to `u16`.
-fn cells(value: u32) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX).max(1)
-}
-
 /// Runs the terminal application until the last window closes.
 ///
 /// # Errors
 /// Returns [`RunError`] if the event loop cannot start, the window cannot
-/// be created, or the shell cannot be spawned.
+/// be created, the renderer cannot initialize, or the shell cannot be
+/// spawned.
 pub fn run() -> Result<(), RunError> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -243,25 +247,5 @@ pub fn run() -> Result<(), RunError> {
     match app.fatal.take() {
         Some(err) => Err(err),
         None => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{cells, pty_size};
-    use au_pty::PtySize;
-    use winit::dpi::PhysicalSize;
-
-    #[test]
-    fn window_pixels_map_to_cells() {
-        // 960x640 with 16x16 cells is 60 columns and 40 rows.
-        assert_eq!(pty_size(PhysicalSize::new(960, 640)), PtySize::new(40, 60));
-    }
-
-    #[test]
-    fn tiny_windows_keep_one_cell() {
-        assert_eq!(pty_size(PhysicalSize::new(1, 1)), PtySize::new(1, 1));
-        assert_eq!(cells(0), 1);
-        assert_eq!(cells(u32::MAX), u16::MAX);
     }
 }

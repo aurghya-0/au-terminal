@@ -9,11 +9,9 @@ rust-version.workspace = true
 [dependencies]
 au-core.workspace = true
 au-pty.workspace = true
+au-render.workspace = true
 crossbeam-channel.workspace = true
-font8x8.workspace = true
-softbuffer.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 winit.workspace = true
 
 [lints]
