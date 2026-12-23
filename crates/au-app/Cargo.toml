@@ -1,0 +1,20 @@
+[package]
+name = "au-app"
+description = "Application shell: winit event loop, windows, tabs and event dispatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+au-core.workspace = true
+au-pty.workspace = true
+crossbeam-channel.workspace = true
+font8x8.workspace = true
+softbuffer.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

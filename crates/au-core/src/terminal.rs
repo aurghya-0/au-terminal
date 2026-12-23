@@ -1,0 +1,585 @@
+//! The `Terminal`: VT parser plus primary/alternate screens and scrollback.
+
+use vte::{Params, Perform};
+
+use crate::cell::{Cell, Color, Pen};
+use crate::screen::{MouseMode, Screen};
+use crate::scrollback::Scrollback;
+
+/// Default scrollback cap: 10k lines.
+pub const DEFAULT_SCROLLBACK: usize = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhichScreen {
+    Primary,
+    Alternate,
+}
+
+/// A complete terminal: feeds bytes in, tracks screen state, and queues
+/// responses (cursor position reports, device attributes) for the pty.
+pub struct Terminal {
+    parser: vte::Parser,
+    primary: Screen,
+    alternate: Screen,
+    active: WhichScreen,
+    scrollback: Scrollback,
+    title: String,
+    cwd: Option<String>,
+    responses: Vec<u8>,
+}
+
+impl Terminal {
+    /// Creates a terminal of `cols`x`rows` with a bounded scrollback.
+    pub fn new(cols: u16, rows: u16, scrollback_limit: usize) -> Self {
+        Self {
+            parser: vte::Parser::new(),
+            primary: Screen::new(cols, rows),
+            alternate: Screen::new(cols, rows),
+            active: WhichScreen::Primary,
+            scrollback: Scrollback::new(scrollback_limit),
+            title: String::new(),
+            cwd: None,
+            responses: Vec::new(),
+        }
+    }
+
+    /// Feeds raw pty bytes through the VT parser.
+    ///
+    /// The parser must persist across calls (an escape sequence can be split
+    /// between pty chunks), but it and the terminal state are both fields of
+    /// `self`: take it out, drive it with `&mut self`, put it back.
+    pub fn advance(&mut self, bytes: &[u8]) {
+        let mut parser = std::mem::replace(&mut self.parser, vte::Parser::new());
+        parser.advance(self, bytes);
+        self.parser = parser;
+    }
+
+    /// The screen currently displayed (what renderers read).
+    pub fn screen(&self) -> &Screen {
+        self.active()
+    }
+
+    /// Lines that scrolled off the primary screen.
+    pub fn scrollback(&self) -> &Scrollback {
+        &self.scrollback
+    }
+
+    /// Window title from OSC 0/2.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Working directory reported by the shell via OSC 7.
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
+    /// Bytes to send back to the application (DSR/DA responses).
+    pub fn responses(&self) -> &[u8] {
+        &self.responses
+    }
+
+    /// Clears the response queue once the caller wrote it to the pty.
+    pub fn clear_responses(&mut self) {
+        self.responses.clear();
+    }
+
+    /// Resizes both screens. Reflow of wrapped lines is a separate M2 step.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.primary.resize(cols, rows);
+        self.alternate.resize(cols, rows);
+    }
+
+    fn active(&self) -> &Screen {
+        match self.active {
+            WhichScreen::Primary => &self.primary,
+            WhichScreen::Alternate => &self.alternate,
+        }
+    }
+
+    fn active_mut(&mut self) -> &mut Screen {
+        match self.active {
+            WhichScreen::Primary => &mut self.primary,
+            WhichScreen::Alternate => &mut self.alternate,
+        }
+    }
+
+    /// Moves a row that scrolled off the primary screen into scrollback.
+    fn after_scroll(&mut self, scrolled: Option<Vec<Cell>>) {
+        if let Some(row) = scrolled
+            && self.active == WhichScreen::Primary
+        {
+            self.scrollback.push(row);
+        }
+    }
+
+    /// Copies terminal-global state (modes, pen) between screens.
+    fn carry_state(from: &Screen, to: &mut Screen) {
+        *to.modes_mut() = *from.modes();
+        *to.pen_mut() = *from.pen();
+    }
+
+    fn enter_alternate(&mut self, clear: bool, save_cursor: bool) {
+        if self.active == WhichScreen::Alternate {
+            return;
+        }
+        if save_cursor {
+            self.primary.save_cursor();
+        }
+        Self::carry_state(&self.primary, &mut self.alternate);
+        if clear {
+            self.alternate.clear();
+        }
+        self.active = WhichScreen::Alternate;
+    }
+
+    fn leave_alternate(&mut self, restore_cursor: bool) {
+        if self.active == WhichScreen::Primary {
+            return;
+        }
+        Self::carry_state(&self.alternate, &mut self.primary);
+        self.active = WhichScreen::Primary;
+        if restore_cursor {
+            self.primary.restore_cursor();
+        }
+    }
+
+    fn set_alternate(&mut self, enable: bool, clear: bool, save_cursor: bool) {
+        if enable {
+            self.enter_alternate(clear, save_cursor);
+        } else {
+            self.leave_alternate(save_cursor);
+        }
+    }
+
+    /// Full reset (`RIS`).
+    fn reset(&mut self) {
+        let (cols, rows) = (self.primary.cols(), self.primary.rows());
+        self.primary = Screen::new(cols, rows);
+        self.alternate = Screen::new(cols, rows);
+        self.active = WhichScreen::Primary;
+        self.scrollback.clear();
+        self.title.clear();
+        self.cwd = None;
+        self.responses.clear();
+    }
+
+    /// Fills the screen with `E` (`DECALN`), used by terminal tests.
+    fn alignment_test(&mut self) {
+        self.active_mut().fill_with('E');
+    }
+
+    /// Answers a device status report: `5` = OK, `6` = cursor position.
+    fn device_status(&mut self, mode: u16) {
+        match mode {
+            5 => self.responses.extend_from_slice(b"\x1b[0n"),
+            6 => {
+                let cursor = self.active().cursor();
+                self.responses.extend_from_slice(
+                    format!("\x1b[{};{}R", cursor.row + 1, cursor.col + 1).as_bytes(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles `SGR` (`CSI ... m`).
+    fn sgr(&mut self, params: &Params) {
+        let pen = self.active_mut().pen_mut();
+        if params.is_empty() {
+            *pen = Pen::default();
+            return;
+        }
+        let groups: Vec<&[u16]> = params.iter().collect();
+        let mut index = 0;
+        while index < groups.len() {
+            let group = groups[index];
+            let code = group.first().copied().unwrap_or(0);
+            match code {
+                0 => *pen = Pen::default(),
+                1 => pen.attrs.bold = true,
+                2 => pen.attrs.dim = true,
+                3 => pen.attrs.italic = true,
+                4 => pen.attrs.underline = true,
+                7 => pen.attrs.reverse = true,
+                9 => pen.attrs.strikethrough = true,
+                21 | 22 => {
+                    pen.attrs.bold = false;
+                    pen.attrs.dim = false;
+                }
+                23 => pen.attrs.italic = false,
+                24 => pen.attrs.underline = false,
+                27 => pen.attrs.reverse = false,
+                29 => pen.attrs.strikethrough = false,
+                30..=37 => pen.fg = Color::Indexed(u8::try_from(code - 30).unwrap_or(0)),
+                39 => pen.fg = Color::Default,
+                40..=47 => pen.bg = Color::Indexed(u8::try_from(code - 40).unwrap_or(0)),
+                49 => pen.bg = Color::Default,
+                90..=97 => pen.fg = Color::Indexed(u8::try_from(code - 90 + 8).unwrap_or(0)),
+                100..=107 => pen.bg = Color::Indexed(u8::try_from(code - 100 + 8).unwrap_or(0)),
+                38 | 48 => {
+                    let target = if code == 38 { &mut pen.fg } else { &mut pen.bg };
+                    if group.len() > 1 {
+                        // Colon form: parameters live in subparams.
+                        apply_extended_color(&group[1..], target);
+                    } else {
+                        // Semicolon form: parameters are separate groups.
+                        let rest: Vec<u16> = groups[index + 1..]
+                            .iter()
+                            .filter_map(|group| group.first().copied())
+                            .collect();
+                        index += apply_extended_color(&rest, target);
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    /// Applies `DECSET`/`DECRST` (`CSI ? ... h/l` and the ANSI `CSI ... h/l`).
+    fn set_modes(&mut self, values: &[&[u16]], enable: bool, private: Option<u8>) {
+        for group in values {
+            let mode = group.first().copied().unwrap_or(0);
+            if private != Some(b'?') {
+                // ANSI modes (insert mode, linefeed mode) are not tracked yet.
+                continue;
+            }
+            match mode {
+                1 => self.active_mut().modes_mut().app_cursor = enable,
+                6 => {
+                    self.active_mut().modes_mut().origin = enable;
+                    let row = if enable {
+                        self.active().scroll_region().0
+                    } else {
+                        0
+                    };
+                    self.active_mut().goto(row, 0);
+                }
+                7 => self.active_mut().modes_mut().autowrap = enable,
+                12 => self.active_mut().modes_mut().cursor_blink = enable,
+                25 => self.active_mut().modes_mut().cursor_visible = enable,
+                47 | 1047 => self.set_alternate(enable, true, false),
+                1000 => self.set_mouse(MouseMode::Press, enable),
+                1002 => self.set_mouse(MouseMode::Drag, enable),
+                1003 => self.set_mouse(MouseMode::Motion, enable),
+                1004 => self.active_mut().modes_mut().focus_events = enable,
+                1006 => self.active_mut().modes_mut().mouse_sgr = enable,
+                1049 => self.set_alternate(enable, true, true),
+                2004 => self.active_mut().modes_mut().bracketed_paste = enable,
+                _ => {}
+            }
+        }
+    }
+
+    /// Enables a mouse protocol, or turns off the one currently active.
+    fn set_mouse(&mut self, mode: MouseMode, enable: bool) {
+        let modes = self.active_mut().modes_mut();
+        if enable {
+            modes.mouse = mode;
+        } else if modes.mouse == mode {
+            modes.mouse = MouseMode::Off;
+        }
+    }
+}
+
+impl Perform for Terminal {
+    fn print(&mut self, ch: char) {
+        let autowrap = self.active().modes().autowrap;
+        let scrolled = self.active_mut().put_char(ch, autowrap);
+        self.after_scroll(scrolled);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x08 => self.active_mut().backspace(),
+            0x09 => self.active_mut().tab(),
+            0x0A..=0x0C => {
+                let scrolled = self.active_mut().line_feed();
+                self.after_scroll(scrolled);
+            }
+            0x0D => self.active_mut().carriage_return(),
+            // BEL and the charset shifts are ignored for now.
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore {
+            return;
+        }
+        let private = intermediates.first().copied();
+        let values: Vec<&[u16]> = params.iter().collect();
+        let nth = |index: usize, default: u16| -> u16 {
+            values
+                .get(index)
+                .and_then(|group| group.first())
+                .copied()
+                .unwrap_or(default)
+        };
+        let raw = |index: usize| -> u16 { nth(index, 0) };
+        // Xterm treats a missing or zero count as 1 for movement commands.
+        let count = |index: usize| -> u16 { nth(index, 1).max(1) };
+
+        match action {
+            'A' => self.active_mut().move_up(count(0)),
+            'B' | 'e' => self.active_mut().move_down(count(0)),
+            'C' => self.active_mut().move_right(count(0)),
+            'D' => self.active_mut().move_left(count(0)),
+            'E' => {
+                self.active_mut().move_down(count(0));
+                self.active_mut().carriage_return();
+            }
+            'F' => {
+                self.active_mut().move_up(count(0));
+                self.active_mut().carriage_return();
+            }
+            'G' | '`' => {
+                let row = self.active().cursor().row;
+                self.active_mut().goto(row, count(0) - 1);
+            }
+            'd' => {
+                let col = self.active().cursor().col;
+                self.active_mut().goto(count(0) - 1, col);
+            }
+            'H' | 'f' => {
+                let origin = self.active().modes().origin;
+                let top = self.active().scroll_region().0;
+                let mut row = count(0) - 1;
+                if origin {
+                    row = row.saturating_add(top);
+                }
+                self.active_mut().goto(row, count(1) - 1);
+            }
+            'I' => {
+                for _ in 0..count(0) {
+                    self.active_mut().tab();
+                }
+            }
+            'Z' => {
+                for _ in 0..count(0) {
+                    self.active_mut().back_tab();
+                }
+            }
+            'J' => {
+                if self.active_mut().erase_display(raw(0)) {
+                    self.scrollback.clear();
+                }
+            }
+            'K' => self.active_mut().erase_line(raw(0)),
+            'X' => self.active_mut().erase_chars(count(0)),
+            '@' => self.active_mut().insert_chars(count(0)),
+            'P' => self.active_mut().delete_chars(count(0)),
+            'L' => self.active_mut().insert_lines(count(0)),
+            'M' => self.active_mut().delete_lines(count(0)),
+            'S' => {
+                let scrolled = self.active_mut().scroll_up(count(0));
+                self.after_scroll(scrolled);
+            }
+            'T' => self.active_mut().scroll_down(count(0)),
+            'r' => {
+                let top = count(0) - 1;
+                let bottom = match values.get(1).and_then(|group| group.first()) {
+                    Some(&n) if n != 0 => n - 1,
+                    _ => self.active().rows() - 1,
+                };
+                self.active_mut().set_scroll_region(top, bottom);
+            }
+            'm' => self.sgr(params),
+            'h' => self.set_modes(&values, true, private),
+            'l' => self.set_modes(&values, false, private),
+            's' => self.active_mut().save_cursor(),
+            'u' => self.active_mut().restore_cursor(),
+            'n' => self.device_status(raw(0)),
+            'c' if private.is_none() => self.responses.extend_from_slice(b"\x1b[?6c"),
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore {
+            return;
+        }
+        match (intermediates.first().copied(), byte) {
+            (None, b'7') => self.active_mut().save_cursor(),
+            (None, b'8') => self.active_mut().restore_cursor(),
+            (None, b'D') => {
+                let scrolled = self.active_mut().line_feed();
+                self.after_scroll(scrolled);
+            }
+            (None, b'E') => {
+                let scrolled = self.active_mut().line_feed();
+                self.after_scroll(scrolled);
+                self.active_mut().carriage_return();
+            }
+            (None, b'M') => self.active_mut().reverse_index(),
+            (None, b'c') => self.reset(),
+            (Some(b'#'), b'8') => self.alignment_test(),
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        let Some((kind, rest)) = params.split_first() else {
+            return;
+        };
+        match *kind {
+            b"0" | b"2" => {
+                let title = rest
+                    .iter()
+                    .map(|part| String::from_utf8_lossy(part))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                self.title = title;
+            }
+            b"7" => {
+                // OSC 7 is `file://host/path`.
+                if let Some(uri) = rest.first() {
+                    self.cwd = Some(String::from_utf8_lossy(uri).into_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // DCS payloads (e.g. sixel, DECRQSS) are consumed and ignored for now.
+    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {}
+
+    fn put(&mut self, _byte: u8) {}
+
+    fn unhook(&mut self) {}
+}
+
+/// Applies the `38`/`48` extended color forms; returns how many parameters
+/// were consumed. Accepts both `5;n` / `2;r;g;b` and the colon forms.
+fn apply_extended_color(params: &[u16], target: &mut Color) -> usize {
+    match params.first() {
+        Some(5) => {
+            if let Some(&index) = params.get(1) {
+                *target = Color::Indexed(u8::try_from(index).unwrap_or(u8::MAX));
+                2
+            } else {
+                0
+            }
+        }
+        Some(2) => {
+            // Colon form may include an empty colorspace slot: 2::r:g:b.
+            let rgb = if params.len() >= 5 {
+                params.get(2..=4)
+            } else {
+                params.get(1..=3)
+            };
+            if let Some(&[r, g, b]) = rgb.and_then(|slice| <&[u16; 3]>::try_from(slice).ok()) {
+                *target = Color::Rgb(component(r), component(g), component(b));
+                4
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn component(value: u16) -> u8 {
+    u8::try_from(value).unwrap_or(u8::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Terminal;
+
+    fn run(input: &str, cols: u16, rows: u16) -> String {
+        let mut terminal = Terminal::new(cols, rows, 100);
+        terminal.advance(input.as_bytes());
+        terminal.screen().dump()
+    }
+
+    #[test]
+    fn title_and_cwd_from_osc() {
+        let mut terminal = Terminal::new(10, 2, 10);
+        terminal.advance(b"\x1b]0;my title\x07\x1b]7;file://host/tmp\x07");
+        assert_eq!(terminal.title(), "my title");
+        assert_eq!(terminal.cwd(), Some("file://host/tmp"));
+    }
+
+    #[test]
+    fn cursor_position_report_queues_a_response() {
+        let mut terminal = Terminal::new(10, 5, 0);
+        terminal.advance(b"\x1b[3;4H\x1b[6n");
+        assert_eq!(terminal.responses(), b"\x1b[3;4R");
+        terminal.clear_responses();
+        assert_eq!(terminal.responses(), b"");
+    }
+
+    #[test]
+    fn sgr_sets_colors_and_attrs() {
+        let mut terminal = Terminal::new(10, 2, 0);
+        terminal.advance(b"\x1b[1;4;31;46mX");
+        let cell = terminal.screen().cell(0, 0);
+        assert_eq!(cell.ch, 'X');
+        assert!(cell.attrs.bold);
+        assert!(cell.attrs.underline);
+        assert_eq!(cell.fg, crate::Color::Indexed(1));
+        assert_eq!(cell.bg, crate::Color::Indexed(6));
+    }
+
+    #[test]
+    fn truecolor_and_256_palette() {
+        let mut terminal = Terminal::new(10, 1, 0);
+        terminal.advance(b"\x1b[38;5;200;48;2;10;20;30mX");
+        let cell = terminal.screen().cell(0, 0);
+        assert_eq!(cell.fg, crate::Color::Indexed(200));
+        assert_eq!(cell.bg, crate::Color::Rgb(10, 20, 30));
+    }
+
+    #[test]
+    fn alternate_screen_roundtrip() {
+        let mut terminal = Terminal::new(10, 2, 10);
+        terminal.advance(b"main");
+        terminal.advance(b"\x1b[?1049h");
+        terminal.advance(b"alt");
+        assert_eq!(run_cursor_row(&terminal), 0);
+        terminal.advance(b"\x1b[?1049l");
+        let dump = terminal.screen().dump();
+        assert!(dump.starts_with("main"), "screen restored: {dump}");
+    }
+
+    fn run_cursor_row(terminal: &Terminal) -> u16 {
+        terminal.screen().cursor().row
+    }
+
+    #[test]
+    fn erase_and_editing_sequences() {
+        assert_eq!(run("abc\rXYZ", 5, 2), "XYZ\n\ncursor: 0;3\n");
+        assert_eq!(run("abcdef\x1b[1;3H\x1b[K", 6, 2), "ab\n\ncursor: 0;2\n");
+        assert_eq!(run("abcdef\x1b[1;3H\x1b[2P", 6, 2), "abef\n\ncursor: 0;2\n");
+        assert_eq!(
+            run("abcdef\x1b[1;3H\x1b[2@", 6, 2),
+            "ab  cd\n\ncursor: 0;2\n"
+        );
+    }
+
+    #[test]
+    fn scroll_region_keeps_lines_in_place() {
+        // Region rows 2-3 of a 4-row screen; LF at the bottom scrolls only it,
+        // so "d" on row 4 stays put.
+        let dump = run("a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[3;1H\n", 3, 4);
+        assert_eq!(dump, "a\nc\n\nd\ncursor: 2;0\n");
+    }
+
+    #[test]
+    fn scrollback_collects_lines_that_left_the_screen() {
+        let mut terminal = Terminal::new(4, 2, 10);
+        // "one" and "two" each get pushed when "three" wraps past the bottom.
+        terminal.advance(b"one\r\ntwo\r\nthree");
+        assert_eq!(terminal.scrollback().len(), 2);
+        let line: String = terminal
+            .scrollback()
+            .line(0)
+            .unwrap()
+            .iter()
+            .map(|cell| cell.ch)
+            .collect();
+        assert_eq!(line, "one ");
+    }
+}

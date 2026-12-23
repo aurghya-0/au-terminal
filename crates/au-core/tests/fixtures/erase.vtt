@@ -1,0 +1,2 @@
+#! size=10x4
+abcdefghij\r\nklmnopqrst\r\nuvwxyz\e[2;5H\e[K\e[3;3H\e[1J

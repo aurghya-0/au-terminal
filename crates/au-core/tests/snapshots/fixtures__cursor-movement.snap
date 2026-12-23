@@ -1,0 +1,11 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+abc
+Zef
+    XY
+
+
+cursor: 1;1
+scrollback: 0

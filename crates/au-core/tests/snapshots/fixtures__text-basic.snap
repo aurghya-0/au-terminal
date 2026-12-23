@@ -1,0 +1,10 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+hello
+world
+
+
+cursor: 1;5
+scrollback: 0

@@ -1,0 +1,102 @@
+# VT support matrix
+
+What `au-core` understands today. Status values: **supported**, **partial**,
+**unsupported** (silently consumed or ignored), **planned**.
+
+The fixture suite in `crates/au-core/tests/fixtures/` is the ground truth for
+behavior; this table is the human-readable index.
+
+## Controls (C0)
+
+| Sequence | Name | Status |
+|---|---|---|
+| `BEL` (0x07) | Bell | partial (ignored, no audio/visual bell yet) |
+| `BS` (0x08) | Backspace | supported |
+| `HT` (0x09) | Tab | supported (fixed 8-column stops) |
+| `LF`/`VT`/`FF` (0x0A-0x0C) | Line feed | supported |
+| `CR` (0x0D) | Carriage return | supported |
+| `SO`/`SI` | Charset shift | unsupported (no charset support) |
+| `ESC` (0x1B) | Escape | supported (parser) |
+
+## Escape sequences (ESC)
+
+| Sequence | Meaning | Status |
+|---|---|---|
+| `ESC 7` / `ESC 8` | Save/restore cursor (DECSC/DECRC) | supported |
+| `ESC D` | Index | supported |
+| `ESC E` | Next line | supported |
+| `ESC M` | Reverse index | supported |
+| `ESC c` | Full reset (RIS) | supported |
+| `ESC # 8` | Screen alignment test (DECALN) | supported |
+
+## CSI sequences
+
+| Final | Meaning | Status |
+|---|---|---|
+| `A` `B` `C` `D` | Cursor up/down/right/left | supported |
+| `E` `F` | Next/previous line | supported |
+| `G` | Cursor horizontal absolute | supported |
+| `H` `f` | Cursor position | supported (origin mode aware) |
+| `d` | Line position absolute | supported |
+| `` ` `` | Horizontal position absolute | supported |
+| `I` `Z` | Forward/backward tab | supported |
+| `J` | Erase in display (0/1/2/3) | supported (`3` clears scrollback) |
+| `K` | Erase in line (0/1/2) | supported |
+| `X` | Erase characters | supported |
+| `@`, `P` | Insert/delete characters | supported |
+| `L`, `M` | Insert/delete lines | supported (inside scroll region) |
+| `S`, `T` | Scroll up/down | supported |
+| `r` | Set scroll region (DECSTBM) | supported |
+| `m` | SGR | supported (see below) |
+| `h` / `l` | Set/reset modes | supported for the modes below |
+| `s` / `u` | Save/restore cursor (ANSI) | supported |
+| `n` | Device status report | supported (`5`, `6`) |
+| `c` | Device attributes | partial (replies as VT102: `ESC[?6c`) |
+
+### Modes (`DECSET`/`DECRST`, private `?`)
+
+| Mode | Meaning | Status |
+|---|---|---|
+| 1 | Application cursor keys | tracked (key encoding: M4) |
+| 6 | Origin mode | supported |
+| 7 | Autowrap (DECAWM) | supported |
+| 12 | Cursor blink | tracked (renderer: M3) |
+| 25 | Cursor visible | supported |
+| 47, 1047 | Alternate screen | supported |
+| 1049 | Alternate screen + cursor save | supported |
+| 1000, 1002, 1003 | Mouse reporting | tracked (events: M4) |
+| 1004 | Focus events | tracked (events: M4) |
+| 1006 | SGR mouse encoding | tracked (events: M4) |
+| 2004 | Bracketed paste | tracked (paste: M4) |
+
+### SGR
+
+Supported: reset (`0`), bold (`1`), dim (`2`), italic (`3`), underline (`4`),
+reverse (`7`), strikethrough (`9`), resets (`21`/`22`/`23`/`24`/`27`/`29`),
+16 colors (`30-37`, `40-47`, `90-97`, `100-107`), defaults (`39`, `49`),
+256-color and truecolor (`38;5;n`, `38;2;r;g;b`, `48;…`, including the colon
+forms).
+
+Not yet: double underline (`21` is treated as bold-off like xterm), curly
+underline (`4:3`), blink (`5`), hidden (`8`), overline (`53`), underline color
+(`58`).
+
+## OSC
+
+| Code | Meaning | Status |
+|---|---|---|
+| 0, 2 | Window title | supported (stored per terminal) |
+| 7 | Working directory | supported (stored raw as `file://…`) |
+| 8 | Hyperlinks | unsupported (consumed) |
+| 52 | Clipboard | unsupported (policy comes with M4/M5) |
+| 10, 11 | Foreground/background color query | unsupported |
+
+## Looking ahead (M2 remainder)
+
+- Combining marks and grapheme clusters (`unicode-segmentation`).
+- Reflow on resize (currently content is anchored top-left and truncated).
+- Background color erase (BCE) and proper `erase` fill with the current pen.
+- Tab stops set/cleared with `HTS`/`TBC`.
+- Charset designation (`ESC ( B` etc.).
+- `DECRQSS`, DCS payloads (currently consumed and ignored).
+- Selection state (M4) and OSC 8 hyperlink storage.

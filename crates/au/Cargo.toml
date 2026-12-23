@@ -1,0 +1,14 @@
+[package]
+name = "au"
+description = "Cross-platform terminal emulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+au-app.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,16 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+hi there X
+
+cursor: 0;10
+0,0: fg=idx1 bg=default bold
+0,1: fg=idx1 bg=default bold
+0,3: fg=idx200 bg=default underline
+0,4: fg=idx200 bg=default underline
+0,5: fg=idx200 bg=default underline
+0,6: fg=idx200 bg=default underline
+0,7: fg=idx200 bg=default underline
+0,9: fg=default bg=#010203 
+scrollback: 0

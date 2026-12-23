@@ -1,0 +1,10 @@
+[package]
+name = "au-render"
+description = "wgpu renderer: glyph atlas, damage tracking, terminal drawing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

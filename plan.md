@@ -1,0 +1,302 @@
+# au-terminal — Project Plan
+
+A fast, correct, cross-platform terminal emulator written in Rust, targeting **Windows, Linux and macOS**.
+
+> `agents.md` describes how to work in this repo. This file is the roadmap and architecture source of truth.
+
+---
+
+## 1. Goals
+
+### Primary goals
+- **Native on all three platforms** — one codebase, no Electron/webview, no platform lock-in.
+- **Correct terminal emulation** — VT/xterm-compatible behavior that real programs (vim, tmux, htop, ssh, git) can rely on.
+- **Fast** — GPU-accelerated rendering, low input latency, high-throughput output with bounded memory.
+- **Hackable** — clean crate boundaries, a pure headless core, and a documented config format.
+
+### Non-goals (initially)
+- Multiplexing across machines (that's tmux/mosh's job).
+- GPU effects (blur, shaders), GUI chrome beyond what a terminal needs.
+- Splits/panes and tabs in v0.1 (tabs planned for v1.0; splits later).
+- Image protocols (sixel, kitty graphics) before v1.0.
+
+### Success criteria for v0.1
+Can be used as a daily-driver terminal for basic work:
+spawn a shell on each OS, render text correctly (including wide chars and truecolor), scroll back, resize, select/copy/paste, mouse reporting, and configure via TOML.
+
+---
+
+## 2. High-level architecture
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│                            au (bin)                              │
+│                     CLI args, logging, bootstrap                 │
+└──────────────────────────────┬───────────────────────────────────┘
+                               │
+┌──────────────────────────────▼───────────────────────────────────┐
+│                           au-app                                 │
+│        winit event loop · window · tabs · input dispatch         │
+│                                                                │  │
+│   au-input ──keys/mouse──►  au-core Terminal  ◄──bytes── au-pty  │
+│   (encode)                     │  (grid/state)        (PTY) ────┼──► shell
+│                                │ dirty rows                     │
+│                                ▼                                │
+│   au-render ◄── snapshot ── au-text (fonts/shaping)              │
+│   (wgpu: bg quads + glyph atlas)                                 │
+└──────────────────────────────────────────────────────────────────┘
+        ▲                                          ▲
+   au-config (TOML, themes)                 platform-specific code
+                                            lives only in au-pty
+```
+
+**Data flow**
+1. The child process (shell) writes to the PTY.
+2. A dedicated reader thread per terminal drains the PTY into a bounded channel.
+3. The UI thread drains the channel each frame, feeds bytes to `au-core`, which parses VT sequences and updates the grid.
+4. `au-render` reads a read-only snapshot of dirty rows, shapes/lays out glyphs via `au-text`, and draws with `wgpu`.
+5. Keyboard/mouse events are encoded by `au-input` and written back to the PTY.
+
+**Threads**
+- UI thread: winit event loop (never blocks).
+- One PTY reader thread per terminal session.
+- (Later, if needed) a parser worker thread for very high output throughput. Start single-threaded and measure.
+
+---
+
+## 3. Workspace layout
+
+```
+au-terminal/
+├── Cargo.toml                  # workspace + [workspace.lints]
+├── rust-toolchain.toml         # pinned stable toolchain
+├── plan.md                     # this file
+├── agents.md                   # instructions for coding agents
+├── docs/
+│   ├── VT-SUPPORT.md           # escape-sequence support matrix
+│   ├── PLATFORMS.md            # per-OS notes (ConPTY quirks, IME, Wayland…)
+│   └── DECISIONS.md            # ADR-style decision log
+├── crates/
+│   ├── au/                     # binary crate: CLI, config loading, app bootstrap
+│   ├── au-app/                 # winit integration, window/tab management, event dispatch
+│   ├── au-core/                # PURE terminal state: grid, screen, scrollback, modes, selection
+│   ├── au-pty/                 # PTY + child-process management (Unix / ConPTY)
+│   ├── au-render/              # wgpu renderer, glyph atlas, damage tracking
+│   ├── au-text/                # font discovery, shaping, metrics, fallback
+│   ├── au-input/               # key/mouse encoding (legacy + kitty keyboard protocol)
+│   └── au-config/              # TOML schema, defaults, themes, hot reload
+└── .github/workflows/          # CI matrix: windows-latest, ubuntu-latest, macos-latest
+```
+
+**Dependency direction** (enforced in review):
+
+```
+au → au-app → {au-core, au-render, au-input, au-config, au-pty}
+au-render → {au-core, au-text}
+au-input  → au-core
+au-pty    → (platform crates only)
+au-core   → (no IO, no platform deps, no threads)
+```
+
+`au-core` must be usable headlessly (tests, benchmarks, fuzzing) with zero platform dependencies.
+
+---
+
+## 4. Key technical decisions
+
+| Area | Decision | Rationale / alternatives |
+|---|---|---|
+| Language | Rust, stable toolchain (edition 2024) | MSRV policy: latest stable at release time; pinned in `rust-toolchain.toml`. |
+| VT parser | `vte` crate (Paul Williams state machine) driving our own `Perform` implementation | Battle-tested, tiny, no_std-friendly. Alternative: hand-written parser (educational but risky). Revisit only if `vte` limits us. |
+| Windowing | `winit` | De facto standard, works on Win32/X11/Wayland/AppKit. Isolated inside `au-app`. |
+| Rendering | `wgpu` (DX12 on Windows, Vulkan on Linux, Metal on macOS) | Cross-platform GPU abstraction, Rust-native. CPU fallback (softbuffer) only if we hit hardware gaps. |
+| Text shaping | `cosmic-text` (fontdb + swash under the hood) | Handles fallback, clusters, emoji; terminal needs are simpler than a word processor but fallback matters. Isolated inside `au-text`. |
+| Fonts | System fonts with per-OS defaults: Windows Cascadia Mono → Consolas, Linux monospace (e.g. DejaVu Sans Mono), macOS SF Mono → Menlo; override in config | No bundled font: smaller binary, no font licensing. `fontdb` handles discovery. |
+| PTY | **Own implementation from day one**, behind a `Pty`/`Child` trait in `au-pty` | unix: `openpty` + `fork`/`exec` with `setsid`/`TIOCSCTTY` (`nix`); windows: ConPTY `CreatePseudoConsole` (`windows` crate). No `portable-pty`. Full control over handles, signals and process-tree cleanup. |
+| Async model | Threads + bounded channels (`crossbeam-channel`), no async runtime in the UI path | Simplest thing that works; tokio not needed for a terminal. |
+| Config | TOML + `serde`, hot reload via `notify` | Human-friendly, Rust-native. |
+| Clipboard | `winit` clipboard + `arboard` where needed | OSC 52 gated by a config policy (`allow` / `deny` / `ask`). |
+| Error handling | `thiserror` in libraries, `anyhow` at binary edges | Typed errors where they matter, ergonomics where they don't. |
+| Logging | `tracing` + `tracing-subscriber`, file + `--log-level` | No `println!` in library code. |
+
+All third-party dependencies must be **MIT / Apache-2.0 / BSD / ISC** licensed. No GPL.
+
+---
+
+## 5. Terminal feature scope
+
+### v0.1 (core)
+- VT100/ECMA-48 parser basics: CSI, OSC, ESC, DCS (consume), C1.
+- Grid: wide chars (`unicode-width`), combining marks, grapheme clusters (`unicode-segmentation`), tabs.
+- Cursor movement, scrolling regions (DECSTBM), insert/delete lines and chars.
+- SGR: 16/256/truecolor, bold, italic, underline (incl. styles), reverse, strikethrough.
+- Alternate screen (`1049`), cursor save/restore, bracketed paste, focus reporting.
+- Scrollback ring buffer with configurable cap, reflow on resize.
+- Mouse reporting: 1000/1002/1003 with SGR (1006) encoding.
+- OSC: title (0/2), cwd (7), hyperlinks (8), clipboard (52, policy-gated), color queries (10/11).
+- Selection (linear, word, line) + copy/paste.
+- Window resize → PTY `TIOCSWINSZ` / `ResizePseudoConsole`.
+
+### v1.0
+- Kitty keyboard protocol (`CSI u`) + `modifyOtherKeys`.
+- Synchronized output (`DECSET 2026`).
+- Shell integration (OSC 133 marks, OSC 7 cwd tracking, command status in UI).
+- Tabs, multiple windows, session scrollback per tab.
+- Themes (bundled + custom), font/ligature configuration.
+- Hyperlink click handling (open in default browser, with safety prompt).
+- Accessibility basics (screen reader output is a stretch goal).
+
+### Later
+- Splits/panes, image protocols (sixel, kitty graphics), background transparency/blur,
+  ligatures if shaping supports them well, remote daemon mode, plugin hooks.
+
+---
+
+## 6. Platform notes
+
+### Windows
+- **ConPTY** (Win10 1809+) is mandatory for modern terminals; no winpty fallback.
+- Default shell: PowerShell 7 → Windows PowerShell → `cmd.exe` (detect, don't hardcode).
+- Beware: ConPTY reflows on resize, emits redraw-heavy output, and has alt-screen quirks. Test on Win10, Win11, Windows Server.
+- Child process trees must be killed with a **job object**, not just the direct child.
+- Windows ARM64 is a first-class target (dev machine is ARM64).
+- High-DPI: per-monitor DPI awareness.
+
+### Linux
+- X11 and Wayland (winit handles both). Wayland clipboard/selection needs care.
+- Default shell from `$SHELL`, fallback `/bin/sh`.
+- Font discovery via fontdb/`fontconfig` paths; respect `XDG_CONFIG_HOME`.
+- Fractional scaling on Wayland is the main rendering risk.
+
+### macOS
+- AppKit integration through winit; menu bar basics (Quit, Copy/Paste, New Tab later).
+- Default shell from `$SHELL` (`/bin/zsh`); respect `~/.config/au/` and `~/Library/Application Support/au/`.
+- Notarization + code signing needed for distribution (Apple Developer account required).
+- Option-as-Meta behavior needs a config option.
+
+---
+
+## 7. Milestones
+
+Each milestone ends with a demoable/verifiable result and a short entry in `docs/DECISIONS.md` if decisions changed.
+
+### M0 — Scaffolding (foundation) ✅ done
+- Workspace with the crate skeleton above, `rust-toolchain.toml`, workspace lints.
+- CI matrix (fmt, clippy `-D warnings`, test, build on all three OSes).
+- Empty window opens via winit on all platforms.
+- **Exit:** `cargo run -p au` opens a blank window on Windows, Linux, macOS (CI at least compiles).
+
+### M1 — PTY plumbing ("dumb terminal")
+- `au-pty`: our own implementation behind a `Pty`/`Child` trait.
+  - Unix: `openpty` + `fork`/`exec` with `setsid`/`TIOCSCTTY`, signal handling (`SIGCHLD`, `SIGWINCH`), `TIOCSWINSZ` resize.
+  - Windows: ConPTY (`CreatePseudoConsole`, duplex pipes, `ResizePseudoConsole`), job object for the process tree.
+- Shell auto-detection (Windows: PowerShell 7 → Windows PowerShell → `cmd.exe`; Unix: `$SHELL` → fallback).
+- Reader thread → bounded channel → UI thread.
+- Render raw output as plain monospace text (no VT parsing yet), keystrokes forwarded.
+- **Exit:** can run `cargo run` inside `au` (interactively it's ugly, but the shell works), and exiting/closing kills the whole process tree with no leaked handles or fds.
+
+### M2 — Terminal core (headless)
+- `vte` parser wired into `au-core`; grid, cursor, SGR, scrollback, alt screen, modes.
+- Golden fixture test harness (input bytes → expected grid dump) + proptest invariants.
+- **Exit:** fixture suite covering the v0.1 feature list passes; no renderer changes required.
+
+### M3 — Renderer (it becomes a real terminal)
+- `au-text`: font discovery, metrics, shaping, fallback.
+- `au-render`: wgpu pipeline, instanced background quads, glyph atlas, cursor rendering, damage tracking.
+- Truecolor, underline styles, wide chars, emoji fallback.
+- **Exit:** `vim`, `htop`, `git log --color` look correct; steady 60 fps while scrolling.
+
+### M4 — Interaction
+- `au-input`: legacy key encoding + modifiers, mouse reporting, bracketed paste.
+- Selection (drag/double/triple click), copy/paste, scrollback scrolling (wheel + keys), search (stretch).
+- OSC 8 hyperlink hover/click, OSC 52 policy.
+- **Exit:** daily-driver checklist passes manually on each OS.
+
+### M5 — Configuration & polish
+- `au-config`: TOML schema, defaults, per-platform paths, hot reload, theme files.
+- CLI: `--config`, `--shell`, `--working-dir`, `--log-level`, `--version`.
+- `docs/VT-SUPPORT.md` filled in; `docs/PLATFORMS.md` quirks documented.
+- **Exit:** all behavior configurable without rebuilding; config errors are friendly and non-fatal.
+
+### M6 — Platform hardening + tabs
+- ConPTY edge cases (resize during alt screen, exit codes, redraw storms).
+- IME support (CJK preedit), dead keys, Option-as-Meta on macOS.
+- Wayland fractional scaling, X11 clipboard selection, focus reporting.
+- Tabs + multiple windows.
+- **Exit:** bug list from real usage on all three OSes burned down; no known crashes.
+
+### M7 — Quality & distribution (v0.1 release)
+- `vttest` + `esctest` pass (documented exceptions); cargo-fuzz target for the parser runs clean.
+- Criterion benchmarks for parser throughput and grid ops; perf targets met.
+- Packaging: `cargo-dist` release binaries, Homebrew tap, winget/scoop manifest, `.deb`/`.rpm`/AUR via cargo-deb/cargo-rpm.
+- **Exit:** signed release artifacts for Windows (x64/arm64), Linux (x64/arm64), macOS (x64/arm64) published from CI.
+
+---
+
+## 8. Testing & quality strategy
+
+- **Unit tests** per module (grid ops, parser actions, key encoding, config parsing).
+- **Golden fixture tests** in `au-core`: `input bytes → expected grid snapshot` (insta snapshots, regenerate with `UPDATE_SNAPSHOTS=1`).
+- **Property tests** (`proptest`): arbitrary byte streams never panic; grid invariants (row width constant, wide-char pairs, scrollback cap respected).
+- **Fuzzing** (`cargo-fuzz`): parser + terminal state machine target; run in CI nightly.
+- **Conformance**: `vttest` and `esctest` run manually in a real session, results recorded in `docs/VT-SUPPORT.md`.
+- **Integration tests**: spawn real shells (`cmd.exe`, `sh`, `zsh`) in `au-pty` and assert round-trip output; `#[cfg]`-gated per OS.
+- **Renderer tests**: atlas/layout math unit-tested on CPU; optional GPU golden-image tests on CI with a software adapter (lavapipe).
+- **Manual checklist** per OS for input/IME/clipboard/DPI before each release.
+
+---
+
+## 9. Performance targets
+
+| Metric | Target |
+|---|---|
+| Time to first frame | < 100 ms (excluding shell startup) |
+| Keystroke → visible echo | < 16 ms (local echo) |
+| Output throughput | ≥ 100 MB/s consumed (`yes`, `cat bigfile`) without unbounded memory |
+| Frame time | < 8 ms at 1080p full-screen scroll on integrated GPU |
+| Memory | Scrollback capped (default 10k lines), total idle < 100 MB |
+| Resize | < 50 ms for 10k scrollback reflow |
+
+Measurement: `criterion` benchmarks + a `--trace` mode logging frame timings.
+
+---
+
+## 10. Risks & mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Bugs in our own PTY layer (fd/handle leaks, races, zombie processes) | High | Keep `au-pty` small with a narrow trait; RAII wrappers for fds/handles/job objects; integration tests spawning real shells per OS; close/kill stress tests. |
+| ConPTY quirks on Windows | High | Early M1/M3 testing on real Windows; document quirks in `docs/PLATFORMS.md`; job objects for cleanup. |
+| IME support complexity | Medium | Defer to M6; keep preedit UI isolated in `au-app`; test with real CJK IME. |
+| `winit`/`wgpu` API churn | Medium | Pin versions; isolate in `au-app`/`au-render`; upgrade deliberately, not incidentally. |
+| Wide-char / grapheme width mismatches | Medium | Follow xterm/wezterm conventions; config override for width mode; fixture tests with CJK + emoji. |
+| Wayland fractional scaling & clipboard | Medium | Test early on real Wayland session; fall back to X11 via `WINIT_UNIX_BACKEND` if needed. |
+| Font fallback/shaping performance on first frame | Low–Medium | Cache shaped glyphs; measure cold start in CI benchmark. |
+| macOS signing/notarization | Medium | Get Apple Developer account before M7; set up CI secrets early. |
+| Scope creep (tabs, splits, images) | High | Strict milestone gates: v0.1 = M0–M7 only. |
+
+---
+
+## 11. Decisions log
+
+All resolved:
+1. **Parser**: `vte` crate.
+2. **Rendering**: `wgpu`.
+3. **PTY**: own implementation from day one (no `portable-pty`).
+4. **Windows default shell**: auto-detect (PowerShell 7 → Windows PowerShell → `cmd.exe`).
+5. **Tabs/splits**: none in v0.1; tabs in v1.0 (M6); splits later.
+6. **Image protocols**: none before v1.0; sixel/kitty graphics later.
+7. **Name/branding**: project `au-terminal`, binary `au`.
+8. **License**: MIT OR Apache-2.0.
+9. **Fonts**: system fonts with per-OS defaults; user override via config.
+
+---
+
+## 12. Prior art & references
+
+- **Alacritty** (Rust, GPU, minimal) — grid model, reflow discussions, vte usage.
+- **WezTerm** (Rust) — `portable-pty`, ConPTY handling, font shaping, multiplexing design.
+- **kitty / Ghostty** (C/Zig) — performance tricks, kitty keyboard protocol, graphics protocols.
+- **xterm ctlseqs**: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+- **ECMA-48** / VT100 user guide (vt100.net) for parser semantics.
+- **suites**: `vttest`, `esctest2`.

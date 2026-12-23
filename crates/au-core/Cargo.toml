@@ -1,0 +1,18 @@
+[package]
+name = "au-core"
+description = "Pure terminal state: grid, screens, scrollback, modes and selection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+unicode-width.workspace = true
+vte.workspace = true
+
+[dev-dependencies]
+insta = "1"
+proptest = "1"
+
+[lints]
+workspace = true

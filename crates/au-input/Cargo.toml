@@ -1,0 +1,10 @@
+[package]
+name = "au-input"
+description = "Keyboard and mouse encoding (legacy and kitty keyboard protocol)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

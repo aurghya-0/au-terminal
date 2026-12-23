@@ -1,0 +1,685 @@
+//! One screen: the cell grid, cursor, scroll margins, modes and SGR pen.
+
+use std::fmt::Write as _;
+
+use unicode_width::UnicodeWidthChar;
+
+use crate::cell::{Attrs, Cell, Color, Pen};
+
+/// Cursor position, 0-based, in cells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cursor {
+    pub row: u16,
+    pub col: u16,
+}
+
+/// Which mouse reporting protocol is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseMode {
+    /// No mouse reporting.
+    #[default]
+    Off,
+    /// Press only (`1000`).
+    Press,
+    /// Press and drag (`1002`).
+    Drag,
+    /// Every motion event (`1003`).
+    Motion,
+}
+
+/// Terminal modes toggled by `DECSET`/`DECRST` and friends.
+// Each mode is an independent flag; a bitset would obscure the meaning.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Modes {
+    /// Autowrap at the right margin (`DECAWM`, on by default).
+    pub autowrap: bool,
+    /// Origin mode: cursor addressing is relative to the scroll region.
+    pub origin: bool,
+    /// Whether the cursor is shown.
+    pub cursor_visible: bool,
+    /// Whether the cursor blinks.
+    pub cursor_blink: bool,
+    /// Application cursor keys (`DECCKM`), affects key encoding later.
+    pub app_cursor: bool,
+    /// Bracketed paste mode (`2004`).
+    pub bracketed_paste: bool,
+    /// Focus event reporting (`1004`).
+    pub focus_events: bool,
+    /// Mouse reporting protocol.
+    pub mouse: MouseMode,
+    /// SGR mouse encoding (`1006`).
+    pub mouse_sgr: bool,
+}
+
+impl Default for Modes {
+    fn default() -> Self {
+        Self {
+            autowrap: true,
+            origin: false,
+            cursor_visible: true,
+            cursor_blink: true,
+            app_cursor: false,
+            bracketed_paste: false,
+            focus_events: false,
+            mouse: MouseMode::Off,
+            mouse_sgr: false,
+        }
+    }
+}
+
+/// Cursor state saved by `DECSC` and restored by `DECRC`.
+#[derive(Clone, Copy, Debug, Default)]
+struct SavedCursor {
+    row: u16,
+    col: u16,
+    pen: Pen,
+    wrap_pending: bool,
+}
+
+/// A full terminal screen.
+#[derive(Debug)]
+pub struct Screen {
+    cols: u16,
+    rows: u16,
+    cells: Vec<Cell>,
+    cursor: Cursor,
+    pen: Pen,
+    saved: SavedCursor,
+    scroll_top: u16,
+    scroll_bottom: u16,
+    modes: Modes,
+    /// The last written cell is at the margin; the next printable character
+    /// wraps first. This is how xterm delays the wrap.
+    wrap_pending: bool,
+}
+
+impl Screen {
+    /// Creates an empty screen of `cols`x`rows` (both clamped to at least 1).
+    pub fn new(cols: u16, rows: u16) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        Self {
+            cols,
+            rows,
+            cells: vec![Cell::default(); usize::from(cols) * usize::from(rows)],
+            cursor: Cursor::default(),
+            pen: Pen::default(),
+            saved: SavedCursor::default(),
+            scroll_top: 0,
+            scroll_bottom: rows - 1,
+            modes: Modes::default(),
+            wrap_pending: false,
+        }
+    }
+
+    /// Number of columns.
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    /// Number of rows.
+    pub fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    /// The cell at `row`/`col` (0-based).
+    ///
+    /// # Panics
+    /// Panics if the coordinates are outside the screen.
+    pub fn cell(&self, row: u16, col: u16) -> &Cell {
+        &self.cells[self.index(row, col)]
+    }
+
+    /// Current cursor position.
+    pub fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// Active modes.
+    pub fn modes(&self) -> &Modes {
+        &self.modes
+    }
+
+    /// Mutable access for the parser glue in `Terminal`.
+    pub(crate) fn modes_mut(&mut self) -> &mut Modes {
+        &mut self.modes
+    }
+
+    /// Current pen (SGR state).
+    pub fn pen(&self) -> &Pen {
+        &self.pen
+    }
+
+    pub(crate) fn pen_mut(&mut self) -> &mut Pen {
+        &mut self.pen
+    }
+
+    /// Scroll region as inclusive 0-based rows.
+    pub fn scroll_region(&self) -> (u16, u16) {
+        (self.scroll_top, self.scroll_bottom)
+    }
+
+    /// Resizes the grid without reflow: content is anchored top-left, the
+    /// cursor is clamped and margins reset. Reflow is a separate M2 step.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if (cols, rows) == (self.cols, self.rows) {
+            return;
+        }
+        let mut cells = vec![Cell::default(); usize::from(cols) * usize::from(rows)];
+        for row in 0..rows.min(self.rows) {
+            for col in 0..cols.min(self.cols) {
+                cells[usize::from(row) * usize::from(cols) + usize::from(col)] =
+                    self.cells[self.index(row, col)];
+            }
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.cells = cells;
+        self.cursor.row = self.cursor.row.min(rows - 1);
+        self.cursor.col = self.cursor.col.min(cols - 1);
+        self.scroll_top = 0;
+        self.scroll_bottom = rows - 1;
+        self.wrap_pending = false;
+        // Truncation can split a wide character at the right edge.
+        for row in 0..rows {
+            self.sanitize_row(row);
+        }
+    }
+
+    /// Fills the whole screen with blanks and homes the cursor.
+    pub(crate) fn clear(&mut self) {
+        self.cells.fill(Cell::default());
+        self.cursor = Cursor::default();
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.wrap_pending = false;
+    }
+
+    /// Fills the whole screen with `ch` and homes the cursor (`DECALN`).
+    pub(crate) fn fill_with(&mut self, ch: char) {
+        self.cells.fill(Cell {
+            ch,
+            ..Cell::default()
+        });
+        self.cursor = Cursor::default();
+        self.wrap_pending = false;
+    }
+
+    fn index(&self, row: u16, col: u16) -> usize {
+        usize::from(row) * usize::from(self.cols) + usize::from(col)
+    }
+
+    fn row_range(&self, row: u16) -> std::ops::Range<usize> {
+        let start = self.index(row, 0);
+        start..start + usize::from(self.cols)
+    }
+
+    fn clear_row(&mut self, row: u16) {
+        let range = self.row_range(row);
+        self.cells[range].fill(Cell::default());
+    }
+
+    /// Clears the whole glyph covering `col`: for half of a wide character
+    /// both halves are removed so no orphan survives.
+    fn clear_glyph_at(&mut self, row: u16, col: u16) {
+        let index = self.index(row, col);
+        if self.cells[index].wide_tail {
+            if col > 0 {
+                self.cells[index - 1] = Cell::default();
+            }
+            self.cells[index] = Cell::default();
+        } else if self.cells[index].ch.width() == Some(2) {
+            self.cells[index] = Cell::default();
+            if col + 1 < self.cols {
+                self.cells[index + 1] = Cell::default();
+            }
+        }
+    }
+
+    /// Repairs wide-character pairs on `row` after an operation that may
+    /// have split one (erasing, inserting, deleting, resizing).
+    fn sanitize_row(&mut self, row: u16) {
+        let cols = usize::from(self.cols);
+        let start = self.index(row, 0);
+        let cells = &mut self.cells[start..start + cols];
+        for col in 0..cols {
+            if cells[col].wide_tail && !(col > 0 && is_wide_lead(&cells[col - 1])) {
+                cells[col] = Cell::default();
+            }
+        }
+        for col in 0..cols {
+            let has_tail = col + 1 < cols && cells[col + 1].wide_tail;
+            if is_wide_lead(&cells[col]) && !has_tail {
+                cells[col] = Cell::default();
+            }
+        }
+    }
+
+    // ---- cursor movement -------------------------------------------------
+
+    pub(crate) fn carriage_return(&mut self) {
+        self.cursor.col = 0;
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        self.cursor.col = self.cursor.col.saturating_sub(1);
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn tab(&mut self) {
+        let next = (usize::from(self.cursor.col) / 8 + 1) * 8;
+        let next = u16::try_from(next).unwrap_or(u16::MAX);
+        self.cursor.col = next.min(self.cols - 1);
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn back_tab(&mut self) {
+        let prev = if self.cursor.col == 0 {
+            0
+        } else {
+            ((self.cursor.col - 1) / 8) * 8
+        };
+        self.cursor.col = prev;
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn move_up(&mut self, n: u16) {
+        let limit = if self.cursor.row >= self.scroll_top {
+            self.scroll_top
+        } else {
+            0
+        };
+        self.cursor.row = self.cursor.row.saturating_sub(n.max(1)).max(limit);
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn move_down(&mut self, n: u16) {
+        let limit = if self.cursor.row <= self.scroll_bottom {
+            self.scroll_bottom
+        } else {
+            self.rows - 1
+        };
+        self.cursor.row = self.cursor.row.saturating_add(n.max(1)).min(limit);
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn move_left(&mut self, n: u16) {
+        self.cursor.col = self.cursor.col.saturating_sub(n.max(1));
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn move_right(&mut self, n: u16) {
+        self.cursor.col = self.cursor.col.saturating_add(n.max(1)).min(self.cols - 1);
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn goto(&mut self, row: u16, col: u16) {
+        self.cursor.row = row.min(self.rows - 1);
+        self.cursor.col = col.min(self.cols - 1);
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn set_scroll_region(&mut self, top: u16, bottom: u16) {
+        if top >= bottom || bottom >= self.rows {
+            return;
+        }
+        self.scroll_top = top;
+        self.scroll_bottom = bottom;
+        self.cursor.row = if self.modes.origin { top } else { 0 };
+        self.cursor.col = 0;
+        self.wrap_pending = false;
+    }
+
+    pub(crate) fn save_cursor(&mut self) {
+        self.saved = SavedCursor {
+            row: self.cursor.row,
+            col: self.cursor.col,
+            pen: self.pen,
+            wrap_pending: self.wrap_pending,
+        };
+    }
+
+    pub(crate) fn restore_cursor(&mut self) {
+        self.cursor.row = self.saved.row.min(self.rows - 1);
+        self.cursor.col = self.saved.col.min(self.cols - 1);
+        self.pen = self.saved.pen;
+        self.wrap_pending = self.saved.wrap_pending;
+    }
+
+    // ---- writing ---------------------------------------------------------
+
+    /// Writes one printable character at the cursor.
+    ///
+    /// Returns the row that scrolled off the top, if any, so the caller can
+    /// move it to scrollback.
+    pub(crate) fn put_char(&mut self, ch: char, autowrap: bool) -> Option<Vec<Cell>> {
+        let width = ch.width().unwrap_or(0);
+        if width == 0 {
+            // Combining marks are not attached yet (M2 follow-up).
+            return None;
+        }
+        let mut scrolled = None;
+        if self.wrap_pending && autowrap {
+            self.carriage_return();
+            scrolled = self.line_feed();
+        }
+        self.wrap_pending = false;
+
+        let width = u16::try_from(width).unwrap_or(1);
+        if width == 2 && self.cursor.col + 1 >= self.cols {
+            // A wide character cannot straddle the margin: blank the last
+            // cell and continue on the next line.
+            let row = self.cursor.row;
+            let col = self.cursor.col;
+            self.clear_glyph_at(row, col);
+            if autowrap {
+                self.carriage_return();
+                scrolled = self.line_feed();
+            }
+        }
+
+        let row = self.cursor.row;
+        let col = self.cursor.col;
+        // Overwriting half of a wide glyph must remove the other half too.
+        self.clear_glyph_at(row, col);
+        if width == 2 {
+            self.clear_glyph_at(row, col + 1);
+        }
+        let index = self.index(row, col);
+        self.cells[index] = Cell::with_pen(ch, self.pen);
+        if width == 2 && col + 1 < self.cols {
+            let tail = self.index(row, col + 1);
+            self.cells[tail] = Cell {
+                wide_tail: true,
+                ..Cell::with_pen(' ', self.pen)
+            };
+        }
+
+        let next = col + width;
+        if next >= self.cols {
+            self.cursor.col = self.cols - 1;
+            self.wrap_pending = true;
+        } else {
+            self.cursor.col = next;
+        }
+        scrolled
+    }
+
+    /// Moves down one line, scrolling at the bottom margin.
+    pub(crate) fn line_feed(&mut self) -> Option<Vec<Cell>> {
+        self.wrap_pending = false;
+        if self.cursor.row == self.scroll_bottom {
+            self.scroll_up(1)
+        } else {
+            if self.cursor.row + 1 < self.rows {
+                self.cursor.row += 1;
+            }
+            None
+        }
+    }
+
+    /// Moves up one line, scrolling down at the top margin.
+    pub(crate) fn reverse_index(&mut self) {
+        self.wrap_pending = false;
+        if self.cursor.row == self.scroll_top {
+            self.scroll_down(1);
+        } else if self.cursor.row > 0 {
+            self.cursor.row -= 1;
+        }
+    }
+
+    // ---- scrolling -------------------------------------------------------
+
+    /// Scrolls the region up by `n` lines. Returns the row that left the
+    /// screen when the region covers the whole screen (candidate for
+    /// scrollback).
+    pub(crate) fn scroll_up(&mut self, n: u16) -> Option<Vec<Cell>> {
+        let region = self.scroll_bottom - self.scroll_top + 1;
+        let n = n.max(1).min(region);
+        let cols = usize::from(self.cols);
+        let top = usize::from(self.scroll_top);
+        let bottom = usize::from(self.scroll_bottom);
+        let full = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows;
+        let leaving = if full {
+            Some(self.cells[top * cols..(top + 1) * cols].to_vec())
+        } else {
+            None
+        };
+        for _ in 0..n {
+            self.cells
+                .copy_within((top + 1) * cols..(bottom + 1) * cols, top * cols);
+            self.cells[bottom * cols..(bottom + 1) * cols].fill(Cell::default());
+        }
+        leaving
+    }
+
+    /// Scrolls the region down by `n` lines.
+    pub(crate) fn scroll_down(&mut self, n: u16) {
+        let region = self.scroll_bottom - self.scroll_top + 1;
+        let n = n.max(1).min(region);
+        let cols = usize::from(self.cols);
+        let top = usize::from(self.scroll_top);
+        let bottom = usize::from(self.scroll_bottom);
+        for _ in 0..n {
+            self.cells
+                .copy_within(top * cols..bottom * cols, (top + 1) * cols);
+            self.cells[top * cols..(top + 1) * cols].fill(Cell::default());
+        }
+    }
+
+    // ---- editing ---------------------------------------------------------
+
+    /// Inserts `n` blank characters at the cursor, shifting the rest right.
+    pub(crate) fn insert_chars(&mut self, n: u16) {
+        let cols = usize::from(self.cols);
+        let col = usize::from(self.cursor.col);
+        let n = usize::from(n).max(1).min(cols - col);
+        let start = self.index(self.cursor.row, 0);
+        self.cells
+            .copy_within(start + col..start + cols - n, start + col + n);
+        self.cells[start + col..start + col + n].fill(Cell::default());
+        let row = self.cursor.row;
+        self.sanitize_row(row);
+    }
+
+    /// Deletes `n` characters at the cursor, shifting the rest left.
+    pub(crate) fn delete_chars(&mut self, n: u16) {
+        let cols = usize::from(self.cols);
+        let col = usize::from(self.cursor.col);
+        let n = usize::from(n).max(1).min(cols - col);
+        let start = self.index(self.cursor.row, 0);
+        self.cells
+            .copy_within(start + col + n..start + cols, start + col);
+        self.cells[start + cols - n..start + cols].fill(Cell::default());
+        let row = self.cursor.row;
+        self.sanitize_row(row);
+    }
+
+    /// Blanks `n` characters from the cursor without shifting.
+    pub(crate) fn erase_chars(&mut self, n: u16) {
+        let col = usize::from(self.cursor.col);
+        let n = usize::from(n).max(1).min(usize::from(self.cols) - col);
+        let start = self.index(self.cursor.row, 0) + col;
+        self.cells[start..start + n].fill(Cell::default());
+        let row = self.cursor.row;
+        self.sanitize_row(row);
+    }
+
+    /// Inserts `n` blank lines at the cursor row inside the scroll region.
+    pub(crate) fn insert_lines(&mut self, n: u16) {
+        let row = self.cursor.row;
+        if row < self.scroll_top || row > self.scroll_bottom {
+            return;
+        }
+        let cols = usize::from(self.cols);
+        let n = usize::from(n)
+            .max(1)
+            .min(usize::from(self.scroll_bottom - row + 1));
+        let start = self.index(row, 0);
+        let end = self.index(self.scroll_bottom + 1, 0);
+        self.cells
+            .copy_within(start..end - n * cols, start + n * cols);
+        self.cells[start..start + n * cols].fill(Cell::default());
+    }
+
+    /// Deletes `n` lines at the cursor row inside the scroll region.
+    pub(crate) fn delete_lines(&mut self, n: u16) {
+        let row = self.cursor.row;
+        if row < self.scroll_top || row > self.scroll_bottom {
+            return;
+        }
+        let cols = usize::from(self.cols);
+        let n = usize::from(n)
+            .max(1)
+            .min(usize::from(self.scroll_bottom - row + 1));
+        let start = self.index(row, 0);
+        let end = self.index(self.scroll_bottom + 1, 0);
+        self.cells.copy_within(start + n * cols..end, start);
+        self.cells[end - n * cols..end].fill(Cell::default());
+    }
+
+    // ---- erasing ---------------------------------------------------------
+
+    /// Erases part of the current line (`EL`, mode 0/1/2).
+    pub(crate) fn erase_line(&mut self, mode: u16) {
+        let row = self.cursor.row;
+        let col = usize::from(self.cursor.col);
+        let cols = usize::from(self.cols);
+        let start = self.index(row, 0);
+        match mode {
+            0 => self.cells[start + col..start + cols].fill(Cell::default()),
+            1 => self.cells[start..=start + col].fill(Cell::default()),
+            2 => self.cells[start..start + cols].fill(Cell::default()),
+            _ => {}
+        }
+        self.sanitize_row(row);
+    }
+
+    /// Erases part of the screen (`ED`, mode 0/1/2) or everything including
+    /// scrollback (mode 3, signalled by the return value).
+    pub(crate) fn erase_display(&mut self, mode: u16) -> bool {
+        let row = self.cursor.row;
+        match mode {
+            0 => {
+                self.erase_line(0);
+                for r in row + 1..self.rows {
+                    self.clear_row(r);
+                }
+                false
+            }
+            1 => {
+                self.erase_line(1);
+                for r in 0..row {
+                    self.clear_row(r);
+                }
+                false
+            }
+            2 => {
+                self.cells.fill(Cell::default());
+                false
+            }
+            3 => {
+                self.cells.fill(Cell::default());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ---- dump ------------------------------------------------------------
+
+    /// Renders the screen as text for fixture tests: one line per row with
+    /// trailing blanks trimmed, then the cursor, then styled cells.
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let cell = self.cell(row, col);
+                if !cell.wide_tail {
+                    out.push(cell.ch);
+                }
+            }
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('\n');
+        }
+        let _ = writeln!(out, "cursor: {};{}", self.cursor.row, self.cursor.col);
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let cell = self.cell(row, col);
+                if cell.fg == Color::Default
+                    && cell.bg == Color::Default
+                    && cell.attrs == Attrs::default()
+                {
+                    continue;
+                }
+                let _ = writeln!(
+                    out,
+                    "{row},{col}: fg={} bg={} {}",
+                    cell.fg.display(),
+                    cell.bg.display(),
+                    cell.attrs.display()
+                );
+            }
+        }
+        out
+    }
+}
+
+/// A cell that starts a wide (2-column) character.
+fn is_wide_lead(cell: &Cell) -> bool {
+    !cell.wide_tail && cell.ch.width() == Some(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Screen;
+
+    #[test]
+    fn writing_wraps_at_the_margin() {
+        let mut screen = Screen::new(3, 2);
+        for ch in "abcdef".chars() {
+            screen.put_char(ch, true);
+        }
+        assert_eq!(screen.dump(), "abc\ndef\ncursor: 1;2\n");
+    }
+
+    #[test]
+    fn scroll_moves_top_row_out() {
+        let mut screen = Screen::new(4, 2);
+        for ch in "abcdefgh".chars() {
+            screen.put_char(ch, true);
+        }
+        // The 9th character wraps past the bottom and scrolls "abcd" out.
+        let leaving = screen.put_char('i', true);
+        let text: String = leaving.unwrap().iter().map(|cell| cell.ch).collect();
+        assert_eq!(text, "abcd");
+        assert_eq!(screen.dump(), "efgh\ni\ncursor: 1;1\n");
+    }
+
+    #[test]
+    fn wide_chars_take_two_cells() {
+        let mut screen = Screen::new(4, 1);
+        screen.put_char('宽', true);
+        screen.put_char('a', true);
+        assert_eq!(screen.cell(0, 0).ch, '宽');
+        assert!(screen.cell(0, 1).wide_tail);
+        assert_eq!(screen.cell(0, 2).ch, 'a');
+    }
+
+    #[test]
+    fn scroll_region_limits_movement() {
+        let mut screen = Screen::new(10, 5);
+        screen.set_scroll_region(1, 3);
+        screen.goto(2, 0);
+        screen.move_up(10);
+        assert_eq!(screen.cursor().row, 1);
+        screen.move_down(10);
+        assert_eq!(screen.cursor().row, 3);
+    }
+}
