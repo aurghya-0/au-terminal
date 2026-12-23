@@ -18,9 +18,12 @@ proptest! {
     }
 
     #[test]
-    fn screen_stays_consistent(data in arbitrary_input()) {
+    fn screen_stays_consistent(data in arbitrary_input(), sizes in proptest::collection::vec((1u16..40, 1u16..10), 0..8)) {
         let mut terminal = Terminal::new(12, 4, 50);
         terminal.advance(&data);
+        for (cols, rows) in sizes {
+            terminal.resize(cols, rows);
+        }
         let screen = terminal.screen();
 
         let cursor = screen.cursor();

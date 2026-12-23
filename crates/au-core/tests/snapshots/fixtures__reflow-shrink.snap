@@ -1,0 +1,10 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+klmno
+pqrst
+uvwxy
+z
+cursor: 3;1
+scrollback: 2

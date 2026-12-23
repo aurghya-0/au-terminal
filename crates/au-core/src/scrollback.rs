@@ -2,12 +2,12 @@
 
 use std::collections::VecDeque;
 
-use crate::cell::Cell;
+use crate::row::Row;
 
 /// Ring buffer of lines that scrolled off the top of the primary screen.
 #[derive(Debug)]
 pub struct Scrollback {
-    rows: VecDeque<Vec<Cell>>,
+    rows: VecDeque<Row>,
     limit: usize,
 }
 
@@ -20,8 +20,8 @@ impl Scrollback {
         }
     }
 
-    /// Appends one line, evicting the oldest when at capacity.
-    pub(crate) fn push(&mut self, row: Vec<Cell>) {
+    /// Appends one row, evicting the oldest when at capacity.
+    pub(crate) fn push(&mut self, row: Row) {
         if self.limit == 0 {
             return;
         }
@@ -52,7 +52,7 @@ impl Scrollback {
     }
 
     /// One stored line, oldest first.
-    pub fn line(&self, index: usize) -> Option<&[Cell]> {
-        self.rows.get(index).map(Vec::as_slice)
+    pub fn line(&self, index: usize) -> Option<&Row> {
+        self.rows.get(index)
     }
 }

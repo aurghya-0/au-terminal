@@ -7,11 +7,13 @@
 //! [`Terminal::responses`] back to the application.
 
 mod cell;
+mod row;
 mod screen;
 mod scrollback;
 mod terminal;
 
 pub use cell::{Attrs, Cell, Color, Pen};
+pub use row::Row;
 pub use screen::{Cursor, Modes, MouseMode, Screen};
 pub use scrollback::Scrollback;
 pub use terminal::{DEFAULT_SCROLLBACK, Terminal};

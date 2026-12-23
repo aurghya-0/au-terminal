@@ -8,7 +8,8 @@
 //! ```
 //!
 //! The rest of the file is terminal input written as text with these
-//! escapes: `\xNN` (hex byte), `\e` (ESC), `\r`, `\n`, `\t` and `\\`.
+//! escapes: `\xNN` (hex byte), `\e` (ESC), `\r`, `\n`, `\t`, `\\` and
+//! `\R{cols}x{rows}` (a terminal resize at that point in the stream).
 //! Everything else is fed as UTF-8, and one trailing newline at the end of
 //! the file is ignored (write `\n` to feed a literal LF). Regenerate
 //! snapshots after an intentional behavior change with:
@@ -41,32 +42,56 @@ fn parse_directive(line: &str) -> (u16, u16, usize) {
     (cols, rows, scrollback)
 }
 
-/// Decodes the textual escape notation into raw terminal input bytes.
-fn decode(input: &str) -> Vec<u8> {
+/// One decoded piece of fixture input.
+enum Input {
+    Bytes(Vec<u8>),
+    Resize(u16, u16),
+}
+
+/// Decodes the textual escape notation into terminal operations.
+fn decode(input: &str) -> Vec<Input> {
     let mut out = Vec::new();
+    let mut bytes = Vec::new();
     let mut chars = input.chars();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
             let mut buf = [0u8; 4];
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
             continue;
         }
         match chars.next() {
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
-                out.push(u8::from_str_radix(&hex, 16).expect("valid \\xNN escape"));
+                bytes.push(u8::from_str_radix(&hex, 16).expect("valid \\xNN escape"));
             }
-            Some('e') => out.push(0x1b),
-            Some('r') => out.push(b'\r'),
-            Some('n') => out.push(b'\n'),
-            Some('t') => out.push(b'\t'),
-            Some('\\') | None => out.push(b'\\'),
+            Some('e') => bytes.push(0x1b),
+            Some('r') => bytes.push(b'\r'),
+            Some('n') => bytes.push(b'\n'),
+            Some('t') => bytes.push(b'\t'),
+            Some('R') => {
+                let spec: String = chars
+                    .by_ref()
+                    .take_while(|ch| ch.is_ascii_digit() || *ch == 'x')
+                    .collect();
+                let (cols, rows) = spec.split_once('x').expect("\\R{cols}x{rows}");
+                if !bytes.is_empty() {
+                    out.push(Input::Bytes(std::mem::take(&mut bytes)));
+                }
+                out.push(Input::Resize(
+                    cols.parse().expect("resize cols"),
+                    rows.parse().expect("resize rows"),
+                ));
+            }
+            Some('\\') | None => bytes.push(b'\\'),
             Some(other) => {
-                out.push(b'\\');
+                bytes.push(b'\\');
                 let mut buf = [0u8; 4];
-                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
             }
         }
+    }
+    if !bytes.is_empty() {
+        out.push(Input::Bytes(bytes));
     }
     out
 }
@@ -95,7 +120,12 @@ fn fixtures() {
         let mut terminal = Terminal::new(cols, rows, scrollback);
         // Text files end with a newline; it is not part of the input.
         let input = input.strip_suffix('\n').unwrap_or(input);
-        terminal.advance(&decode(input));
+        for item in decode(input) {
+            match item {
+                Input::Bytes(bytes) => terminal.advance(&bytes),
+                Input::Resize(cols, rows) => terminal.resize(cols, rows),
+            }
+        }
 
         let mut dump = terminal.screen().dump();
         let _ = writeln!(dump, "scrollback: {}", terminal.scrollback().len());

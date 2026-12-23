@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Attrs, Cell, Color, Pen};
+use crate::row::Row;
 
 /// Cursor position, 0-based, in cells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,6 +103,8 @@ pub struct Screen {
     /// The last written cell is at the margin; the next printable character
     /// wraps first. This is how xterm delays the wrap.
     wrap_pending: bool,
+    /// One entry per row: whether the next row continues it (soft wrap).
+    wrapped: Vec<bool>,
     /// One entry per column: whether a tab stop is set there.
     tabs: Vec<bool>,
     /// Whether G0/G1 are line-drawing or ASCII, and which one is active.
@@ -126,6 +129,7 @@ impl Screen {
             scroll_bottom: rows - 1,
             modes: Modes::default(),
             wrap_pending: false,
+            wrapped: vec![false; usize::from(rows)],
             tabs: default_tabs(cols),
             g0: Charset::Ascii,
             g1: Charset::Ascii,
@@ -203,6 +207,7 @@ impl Screen {
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.wrap_pending = false;
+        self.wrapped = vec![false; usize::from(rows)];
         // Tab stops default to every 8 columns; resizing keeps existing ones
         // and adds defaults for new columns.
         let old = self.tabs.len();
@@ -223,6 +228,46 @@ impl Screen {
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.wrap_pending = false;
+        self.wrapped.fill(false);
+    }
+
+    /// Snapshot of the screen rows, oldest first (used by reflow).
+    pub(crate) fn to_rows(&self) -> Vec<Row> {
+        (0..self.rows)
+            .map(|row| Row {
+                cells: self.cells[self.row_range(row)].to_vec(),
+                wrapped: self.wrapped[usize::from(row)],
+            })
+            .collect()
+    }
+
+    /// Replaces the whole content after a reflow. `content` must have
+    /// exactly `rows` entries of `cols` cells each; margins reset and the
+    /// pending-wrap state is dropped.
+    pub(crate) fn set_content(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        content: Vec<Row>,
+        cursor_row: u16,
+        cursor_col: u16,
+    ) {
+        self.cols = cols;
+        self.rows = rows;
+        self.cells.clear();
+        self.wrapped.clear();
+        for row in content {
+            self.cells.extend(row.cells);
+            self.wrapped.push(row.wrapped);
+        }
+        self.cursor = Cursor {
+            row: cursor_row.min(rows - 1),
+            col: cursor_col.min(cols - 1),
+        };
+        self.scroll_top = 0;
+        self.scroll_bottom = rows - 1;
+        self.wrap_pending = false;
+        self.tabs = default_tabs(cols);
     }
 
     /// Fills the whole screen with `ch` and homes the cursor (`DECALN`).
@@ -450,7 +495,7 @@ impl Screen {
     ///
     /// Returns the row that scrolled off the top, if any, so the caller can
     /// move it to scrollback.
-    pub(crate) fn put_char(&mut self, ch: char, autowrap: bool) -> Option<Vec<Cell>> {
+    pub(crate) fn put_char(&mut self, ch: char, autowrap: bool) -> Option<Row> {
         let ch = self.translate(ch);
         let width = ch.width().unwrap_or(0);
         if width == 0 {
@@ -459,23 +504,35 @@ impl Screen {
         }
         let mut scrolled = None;
         if self.wrap_pending && autowrap {
+            self.mark_wrapped();
             self.carriage_return();
             scrolled = self.line_feed();
         }
         self.wrap_pending = false;
 
         let width = u16::try_from(width).unwrap_or(1);
-        if width == 2 && self.cursor.col + 1 >= self.cols {
+        let ch = if width == 2 && self.cursor.col + 1 >= self.cols {
             // A wide character cannot straddle the margin: blank the last
             // cell and continue on the next line.
             let row = self.cursor.row;
             let col = self.cursor.col;
             self.clear_glyph_at(row, col);
             if autowrap {
+                self.mark_wrapped();
                 self.carriage_return();
                 scrolled = self.line_feed();
             }
-        }
+            if self.cursor.col + 1 >= self.cols {
+                // Still no room (autowrap is off or there is one column):
+                // degrade to a blank rather than leave half a glyph.
+                ' '
+            } else {
+                ch
+            }
+        } else {
+            ch
+        };
+        let width = if ch.width() == Some(2) { 2 } else { 1 };
 
         let row = self.cursor.row;
         let col = self.cursor.col;
@@ -504,6 +561,12 @@ impl Screen {
         scrolled
     }
 
+    /// Records that the cursor's row continues on the next row.
+    fn mark_wrapped(&mut self) {
+        let row = usize::from(self.cursor.row);
+        self.wrapped[row] = true;
+    }
+
     /// Attaches a zero-width character (combining mark) to the cell before
     /// the cursor, which is where the base character was written.
     fn append_combining(&mut self, ch: char) {
@@ -522,7 +585,7 @@ impl Screen {
     }
 
     /// Moves down one line, scrolling at the bottom margin.
-    pub(crate) fn line_feed(&mut self) -> Option<Vec<Cell>> {
+    pub(crate) fn line_feed(&mut self) -> Option<Row> {
         self.wrap_pending = false;
         if self.cursor.row == self.scroll_bottom {
             self.scroll_up(1)
@@ -549,7 +612,7 @@ impl Screen {
     /// Scrolls the region up by `n` lines. Returns the row that left the
     /// screen when the region covers the whole screen (candidate for
     /// scrollback).
-    pub(crate) fn scroll_up(&mut self, n: u16) -> Option<Vec<Cell>> {
+    pub(crate) fn scroll_up(&mut self, n: u16) -> Option<Row> {
         let region = self.scroll_bottom - self.scroll_top + 1;
         let n = n.max(1).min(region);
         let cols = usize::from(self.cols);
@@ -557,14 +620,19 @@ impl Screen {
         let bottom = usize::from(self.scroll_bottom);
         let full = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows;
         let leaving = if full {
-            Some(self.cells[top * cols..(top + 1) * cols].to_vec())
+            Some(Row {
+                cells: self.cells[top * cols..(top + 1) * cols].to_vec(),
+                wrapped: self.wrapped[top],
+            })
         } else {
             None
         };
         let blank = self.blank();
         for _ in 0..n {
             self.cells[top * cols..(bottom + 1) * cols].rotate_left(cols);
+            self.wrapped[top..=bottom].rotate_left(1);
             self.cells[bottom * cols..(bottom + 1) * cols].fill(blank.clone());
+            self.wrapped[bottom] = false;
         }
         leaving
     }
@@ -579,7 +647,9 @@ impl Screen {
         let blank = self.blank();
         for _ in 0..n {
             self.cells[top * cols..(bottom + 1) * cols].rotate_right(cols);
+            self.wrapped[top..=bottom].rotate_right(1);
             self.cells[top * cols..(top + 1) * cols].fill(blank.clone());
+            self.wrapped[top] = false;
         }
     }
 
@@ -634,7 +704,9 @@ impl Screen {
         let start = self.index(row, 0);
         let end = self.index(self.scroll_bottom + 1, 0);
         self.cells[start..end].rotate_right(n * cols);
+        self.wrapped[usize::from(row)..=usize::from(self.scroll_bottom)].rotate_right(n);
         self.fill_blank(start..start + n * cols);
+        self.wrapped[usize::from(row)..usize::from(row) + n].fill(false);
     }
 
     /// Deletes `n` lines at the cursor row inside the scroll region.
@@ -650,7 +722,10 @@ impl Screen {
         let start = self.index(row, 0);
         let end = self.index(self.scroll_bottom + 1, 0);
         self.cells[start..end].rotate_left(n * cols);
+        self.wrapped[usize::from(row)..=usize::from(self.scroll_bottom)].rotate_left(n);
         self.fill_blank(end - n * cols..end);
+        let bottom = usize::from(self.scroll_bottom);
+        self.wrapped[bottom + 1 - n..=bottom].fill(false);
     }
 
     // ---- erasing ---------------------------------------------------------
@@ -816,7 +891,7 @@ mod tests {
         }
         // The 9th character wraps past the bottom and scrolls "abcd" out.
         let leaving = screen.put_char('i', true);
-        let text: String = leaving.unwrap().iter().map(|cell| cell.ch).collect();
+        let text: String = leaving.unwrap().cells.iter().map(|cell| cell.ch).collect();
         assert_eq!(text, "abcd");
         assert_eq!(screen.dump(), "efgh\ni\ncursor: 1;1\n");
     }

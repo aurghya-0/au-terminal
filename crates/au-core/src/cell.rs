@@ -102,6 +102,8 @@ impl Cell {
     /// Whether the cell is a plain empty cell.
     pub fn is_blank(&self) -> bool {
         self.ch == ' '
+            && !self.wide_tail
+            && self.extra.is_none()
             && self.fg == Color::Default
             && self.bg == Color::Default
             && self.attrs == Attrs::default()

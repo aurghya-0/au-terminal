@@ -105,9 +105,18 @@ underline (`4:3`), blink (`5`), hidden (`8`), overline (`53`), underline color
 | DEC Special Graphics (line drawing) | supported |
 | Background color erase (BCE) | supported for erase/insert/scroll |
 
+## Resize
+
+| Feature | Status |
+|---|---|
+| Primary screen reflow (soft-wrapped lines) | supported |
+| Scrollback reflow | supported (rows move between screen and history) |
+| Cursor anchoring when shrinking | supported for content above the cursor |
+| Alternate screen | partial (clamped/expanded; apps redraw after the resize) |
+| Wide characters across a rewrap boundary | supported (pairs never split) |
+
 ## Looking ahead (M2 remainder)
 
-- Reflow on resize (currently content is anchored top-left and truncated).
 - Full grapheme clustering with `unicode-segmentation` (emoji ZWJ sequences).
 - `DECRQSS`, DCS payloads (currently consumed and ignored).
 - Selection state (M4) and OSC 8 hyperlink storage.

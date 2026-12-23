@@ -1,8 +1,10 @@
 //! The `Terminal`: VT parser plus primary/alternate screens and scrollback.
 
+use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
 use crate::cell::{Cell, Color, Pen};
+use crate::row::Row;
 use crate::screen::{MouseMode, Screen};
 use crate::scrollback::Scrollback;
 
@@ -84,10 +86,91 @@ impl Terminal {
         self.responses.clear();
     }
 
-    /// Resizes both screens. Reflow of wrapped lines is a separate M2 step.
+    /// Resizes the terminal.
+    ///
+    /// The primary screen is reflowed: soft-wrapped lines are rewrapped to
+    /// the new width, pulling rows from or pushing rows to scrollback so the
+    /// content and the cursor stay visible. The alternate screen is only
+    /// clamped/expanded, since full-screen applications redraw themselves
+    /// after a resize.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.primary.resize(cols, rows);
+        let cols = cols.max(1);
+        let rows = rows.max(1);
         self.alternate.resize(cols, rows);
+        self.reflow_primary(cols, rows);
+    }
+
+    /// Rewraps the primary screen and its scrollback around soft wraps.
+    fn reflow_primary(&mut self, cols: u16, rows: u16) {
+        let old_cols = usize::from(self.primary.cols());
+        let cursor_index = self.scrollback.len() + usize::from(self.primary.cursor().row);
+        let cursor_col = usize::from(self.primary.cursor().col);
+
+        // All rows, oldest first: scrollback, then the screen.
+        let mut all: Vec<Row> = (0..self.scrollback.len())
+            .filter_map(|index| self.scrollback.line(index).cloned())
+            .collect();
+        all.extend(self.primary.to_rows());
+
+        // Trailing blank rows below the cursor would push real content into
+        // scrollback when shrinking; drop them (they are re-added later).
+        let mut keep = all.len();
+        while keep > cursor_index + 1 && all[keep - 1].is_blank() && !all[keep - 1].wrapped {
+            keep -= 1;
+        }
+        all.truncate(keep);
+
+        let width = usize::from(cols);
+        let mut rewrapped: Vec<Row> = Vec::with_capacity(all.len());
+        let mut new_cursor = (0usize, 0usize);
+        let mut index = 0;
+        while index < all.len() {
+            let start = index;
+            // Join soft-wrapped rows into one logical line.
+            let mut line: Vec<Cell> = Vec::new();
+            loop {
+                line.extend_from_slice(&all[index].cells);
+                if all[index].wrapped && index + 1 < all.len() {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            let cursor_offset = (start..=index)
+                .contains(&cursor_index)
+                .then(|| (cursor_index - start) * old_cols + cursor_col)
+                .map(|offset| offset.min(line.len()));
+
+            // Trailing blanks are padding, not content.
+            while line.last().is_some_and(Cell::is_blank) {
+                line.pop();
+            }
+
+            if let Some(position) = layout_line(&mut rewrapped, &line, width, cursor_offset) {
+                new_cursor = position;
+            }
+            index += 1;
+        }
+
+        // Keep the last `rows` rows on screen; older ones return to
+        // scrollback. Shrinking therefore never hides the cursor.
+        let screen_rows = usize::from(rows);
+        let mut cursor_row = new_cursor.0;
+        if rewrapped.len() > screen_rows {
+            let excess = rewrapped.len() - screen_rows;
+            let drained: Vec<Row> = rewrapped.drain(..excess).collect();
+            for row in drained {
+                self.scrollback.push(row);
+            }
+            cursor_row = cursor_row.saturating_sub(excess);
+        }
+        while rewrapped.len() < screen_rows {
+            rewrapped.push(Row::new(vec![Cell::default(); width], false));
+        }
+        let cursor_row = u16::try_from(cursor_row.min(screen_rows - 1)).unwrap_or(0);
+        let cursor_col = u16::try_from(new_cursor.1).unwrap_or(0);
+        self.primary
+            .set_content(cols, rows, rewrapped, cursor_row, cursor_col);
     }
 
     fn active(&self) -> &Screen {
@@ -105,7 +188,7 @@ impl Terminal {
     }
 
     /// Moves a row that scrolled off the primary screen into scrollback.
-    fn after_scroll(&mut self, scrolled: Option<Vec<Cell>>) {
+    fn after_scroll(&mut self, scrolled: Option<Row>) {
         if let Some(row) = scrolled
             && self.active == WhichScreen::Primary
         {
@@ -281,6 +364,81 @@ impl Terminal {
             modes.mouse = MouseMode::Off;
         }
     }
+}
+
+/// Lays one logical line out into rows of `width`, appending them to `rows`.
+///
+/// Never splits a wide character: if only one column is left before a
+/// two-column glyph, the row is padded and the glyph starts the next one.
+/// Returns the new position of the cell at index `cursor` (or of the end
+/// position when `cursor` is at/past the line length).
+fn layout_line(
+    rows: &mut Vec<Row>,
+    line: &[Cell],
+    width: usize,
+    cursor: Option<usize>,
+) -> Option<(usize, usize)> {
+    let mut cursor_pos = None;
+    if line.is_empty() {
+        rows.push(Row::new(vec![Cell::default(); width], false));
+        return cursor.map(|_| (rows.len() - 1, 0));
+    }
+
+    // A wide character cannot fit in a one-column terminal; degrade it to
+    // blanks (indices, and therefore the cursor, stay put).
+    let degraded;
+    let line: &[Cell] = if width < 2 {
+        degraded = line
+            .iter()
+            .map(|cell| {
+                if cell.wide_tail || cell.ch.width() == Some(2) {
+                    Cell::default()
+                } else {
+                    cell.clone()
+                }
+            })
+            .collect::<Vec<Cell>>();
+        &degraded
+    } else {
+        line
+    };
+
+    let mut current: Vec<Cell> = Vec::with_capacity(width);
+    for (index, cell) in line.iter().enumerate() {
+        // Keep wide characters whole.
+        if cell.ch.width() == Some(2) && !cell.wide_tail && current.len() + 1 == width {
+            current.push(Cell::default());
+            rows.push(Row::new(std::mem::take(&mut current), true));
+        }
+        if cursor == Some(index) {
+            cursor_pos = Some((rows.len(), current.len()));
+        }
+        current.push(cell.clone());
+        if current.len() == width {
+            rows.push(Row::new(std::mem::take(&mut current), true));
+        }
+    }
+
+    if let Some(offset) = cursor
+        && offset >= line.len()
+    {
+        // One past the last cell is a valid cursor position; when the row is
+        // full the cursor stays on its last column (pending wrap).
+        cursor_pos = Some(if current.is_empty() {
+            (rows.len() - 1, width - 1)
+        } else {
+            (rows.len(), current.len())
+        });
+    }
+
+    if !current.is_empty() {
+        current.resize(width, Cell::default());
+        rows.push(Row::new(current, false));
+    }
+    if let Some(last) = rows.last_mut() {
+        last.wrapped = false;
+    }
+    cursor_pos
 }
 
 impl Perform for Terminal {
@@ -587,6 +745,7 @@ mod tests {
             .scrollback()
             .line(0)
             .unwrap()
+            .cells
             .iter()
             .map(|cell| cell.ch)
             .collect();
