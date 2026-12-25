@@ -318,3 +318,48 @@ touching renderer interfaces while fixing width decisions everywhere.
 cursor/selection would disagree); delaying writes until a timer (rejected:
 output must be visible synchronously after `advance`).
 
+---
+
+## 0009: `au-input` owns input encoding; legacy VT first
+
+**Date:** 2026-12-26 · **Milestone:** M4 (first slice)
+
+**Context:** M1's key encoder lived in `au-app` and only covered basic keys.
+M4 needs full legacy key encoding with modifiers and application cursor mode,
+mouse reporting (1000/1002/1003 with legacy bytes or SGR 1006), bracketed
+paste and focus events. `au-input` was a placeholder and its architecture
+rule is `au-input → au-core`.
+
+**Decision:**
+- `au-input` defines platform-neutral `Key`/`NamedKey`/`Modifiers`/`KeyModes`
+  and `encode_key`, plus `MouseEvent`/`MouseButton`/`MouseAction` and
+  `encode_mouse`, `encode_paste`, `encode_focus`. Encoding appends to a
+  caller-provided `Vec<u8>` (no per-event allocation except small CSI
+  formatting paths) and returns whether bytes were produced. It depends only
+  on `au-core` for `Modes`.
+- Legacy key details: arrows/Home/End use `ESC O` in application cursor mode
+  and `ESC [` otherwise; modified keys use `CSI 1;mod letter`; F1–F4 use SS3
+  `P..S` (or `CSI 1;mod P..S`), F5–F12 use `CSI n ~`; Alt prefixes `ESC`;
+  Ctrl maps printable characters to control codes; Super shortcuts are left
+  to the OS.
+- Mouse encoding follows xterm: SGR (`CSI < Cb; Cx; Cy M/m`) uses 1-based
+  cell coordinates and preserves button identity on release; legacy sends
+  `CSI M` plus three bytes offset by 32 (coordinates clamped to a byte).
+  Mode filtering happens in the encoder. `au-app` maps winit pointer events
+  to cells using `Renderer::cell_size`, tracks held buttons for drag motion,
+  and reports wheels as `WheelUp`/`WheelDown`.
+- `au-app/src/input.rs` is now only a winit-to-`au-input` adapter; app
+  pointer/mouse/focus handling forwards encoded bytes when the terminal has
+  reporting enabled.
+- Scope limits for this slice: keyboard paste into selection/clipboard, kitty
+  keyboard protocol and wheel-based scrollback (when mouse reporting is off)
+  are still to come.
+
+**Why:** Keeping encoding in a pure crate makes the full legacy matrix
+unit-testable without windows or a PTY and keeps `winit` types confined to
+`au-app`. App cursor mode is read from `au-core`'s `Modes` at event time.
+
+**Alternatives:** calling winit key types directly from `au-input` (rejected:
+platform crate would leak into a pure library); encoding mouse events in
+`au-app` (rejected: harder to test and duplicates `Modes` knowledge).
+

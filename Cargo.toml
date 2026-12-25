@@ -21,6 +21,7 @@ rust-version = "1.100"
 # Internal crates (add entries here as crates start depending on each other)
 au-app = { path = "crates/au-app" }
 au-core = { path = "crates/au-core" }
+au-input = { path = "crates/au-input" }
 au-pty = { path = "crates/au-pty" }
 au-render = { path = "crates/au-render" }
 au-text = { path = "crates/au-text" }

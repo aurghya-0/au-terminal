@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 au-core.workspace = true
+au-input.workspace = true
 au-pty.workspace = true
 au-render.workspace = true
 crossbeam-channel.workspace = true

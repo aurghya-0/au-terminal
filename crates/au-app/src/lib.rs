@@ -11,12 +11,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use au_core::{DEFAULT_SCROLLBACK, Terminal};
+use au_input::{KeyModes, MouseAction, MouseButton, MouseEvent};
 use au_pty::{DEFAULT_CAPACITY, PtySize, Session, default_shell, spawn_reader_notifying};
 use au_render::Renderer;
 use crossbeam_channel::Receiver;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
@@ -75,6 +76,10 @@ struct App {
     frames_presented: u64,
     /// When the last frame was presented (trace mode interval source).
     last_present: Option<Instant>,
+    /// Latest pointer position in physical window pixels.
+    pointer: (f64, f64),
+    /// Pressed mouse buttons (left, middle, right) for drag reporting.
+    mouse_pressed: [bool; 3],
     modifiers: ModifiersState,
     proxy: EventLoopProxy<UserEvent>,
     fatal: Option<RunError>,
@@ -94,6 +99,8 @@ impl App {
             trace: options.trace,
             frames_presented: 0,
             last_present: None,
+            pointer: (0.0, 0.0),
+            mouse_pressed: [false; 3],
             modifiers: ModifiersState::empty(),
             proxy,
             fatal: None,
@@ -144,12 +151,77 @@ impl App {
 
     /// Forwards a key press to the shell.
     fn send_key(&mut self, event: &winit::event::KeyEvent) {
-        let Some(bytes) = input::encode_key(event, self.modifiers) else {
+        let Some(terminal) = &self.terminal else {
             return;
         };
+        let modes = KeyModes::from_modes(terminal.screen().modes());
+        let mut bytes = Vec::new();
+        if input::encode_key(event, self.modifiers, modes, &mut bytes) {
+            self.write_input(&bytes);
+        }
+    }
+
+    /// Writes input bytes to the shell and restarts the blink cycle.
+    fn write_input(&mut self, bytes: &[u8]) {
         if let Some(session) = &mut self.session {
-            let _ = session.write_all(&bytes);
+            let _ = session.write_all(bytes);
             self.reset_blink();
+        }
+    }
+
+    /// Converts the last pointer position to a 0-based cell in the grid.
+    // Coordinates here are non-negative pixel counts below the window size,
+    // so truncation to an integer cell index is intentional.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn pointer_cell(&self) -> Option<(u16, u16)> {
+        let renderer = self.renderer.as_ref()?;
+        let terminal = self.terminal.as_ref()?;
+        let (cell_width, cell_height) = renderer.cell_size();
+        let (x, y) = self.pointer;
+        if x < 0.0 || y < 0.0 {
+            return None;
+        }
+        let col = (x / f64::from(cell_width.max(1))).floor() as u32;
+        let row = (y / f64::from(cell_height.max(1))).floor() as u32;
+        let screen = terminal.screen();
+        if col >= u32::from(screen.cols()) || row >= u32::from(screen.rows()) {
+            return None;
+        }
+        Some((u16::try_from(col).ok()?, u16::try_from(row).ok()?))
+    }
+
+    /// The button currently held for drag motion events.
+    fn held_button(&self) -> MouseButton {
+        if self.mouse_pressed[0] {
+            MouseButton::Left
+        } else if self.mouse_pressed[1] {
+            MouseButton::Middle
+        } else if self.mouse_pressed[2] {
+            MouseButton::Right
+        } else {
+            MouseButton::None
+        }
+    }
+
+    /// Reports a mouse event to the terminal application when reporting is
+    /// enabled.
+    fn send_mouse_event(&mut self, button: MouseButton, action: MouseAction) {
+        let Some((col, row)) = self.pointer_cell() else {
+            return;
+        };
+        let Some(terminal) = &self.terminal else {
+            return;
+        };
+        let event = MouseEvent {
+            button,
+            action,
+            col,
+            row,
+            modifiers: input::modifiers(self.modifiers),
+        };
+        let mut bytes = Vec::new();
+        if au_input::encode_mouse(event, terminal.screen().modes(), &mut bytes) {
+            self.write_input(&bytes);
         }
     }
 
@@ -302,6 +374,56 @@ impl ApplicationHandler<UserEvent> for App {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } => self.send_key(&event),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = (position.x, position.y);
+                let button = self.held_button();
+                self.send_mouse_event(button, MouseAction::Motion);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(input_button) = input::mouse_button(button) else {
+                    return;
+                };
+                let pressed = state == winit::event::ElementState::Pressed;
+                let slot = match input_button {
+                    MouseButton::Left => Some(0),
+                    MouseButton::Middle => Some(1),
+                    MouseButton::Right => Some(2),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    self.mouse_pressed[slot] = pressed;
+                }
+                let action = if pressed {
+                    MouseAction::Press
+                } else {
+                    MouseAction::Release
+                };
+                self.send_mouse_event(input_button, action);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let button = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (y > 0.0)
+                        .then_some(MouseButton::WheelUp)
+                        .or_else(|| (y < 0.0).then_some(MouseButton::WheelDown)),
+                    MouseScrollDelta::PixelDelta(position) => (position.y > 0.0)
+                        .then_some(MouseButton::WheelUp)
+                        .or_else(|| (position.y < 0.0).then_some(MouseButton::WheelDown)),
+                };
+                if let Some(button) = button {
+                    self.send_mouse_event(button, MouseAction::Press);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.mouse_pressed = [false; 3];
+                }
+                if let Some(terminal) = &self.terminal {
+                    let mut bytes = Vec::new();
+                    if au_input::encode_focus(focused, terminal.screen().modes(), &mut bytes) {
+                        self.write_input(&bytes);
+                    }
+                }
+            }
             WindowEvent::RedrawRequested => {
                 let started = Instant::now();
                 let presented = if let (Some(renderer), Some(terminal)) =

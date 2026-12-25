@@ -119,6 +119,7 @@ name = "au-app"
 version = "0.1.0"
 dependencies = [
  "au-core",
+ "au-input",
  "au-pty",
  "au-render",
  "crossbeam-channel",
@@ -145,6 +146,9 @@ dependencies = [
 [[package]]
 name = "au-input"
 version = "0.1.0"
+dependencies = [
+ "au-core",
+]
 
 [[package]]
 name = "au-pty"

@@ -45,7 +45,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 | M1 — PTY plumbing | Done | Own PTY layer, shell detection, bounded reader thread, process-tree cleanup |
 | M2 — Terminal core | Mostly done | Parser, grid, scrollback/reflow, SGR, alt screen, wide chars, combining marks, grapheme clustering; remaining: DECRQSS/DCS details |
 | M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction via full reset, `--trace` frame timings; offscreen partial redraws deferred (full-frame replay measured at ~59 fps full-screen scroll) |
-| M4 — Interaction | Started | Basic key forwarding works; full input encoding, mouse reporting, selection, copy/paste and scrolling not yet |
+| M4 — Interaction | In progress | `au-input` legacy key encoding (modifiers, app cursor mode), mouse reporting (1000/1002/1003, legacy + SGR), focus and bracketed-paste encoders; selection, copy/paste and scrollback scrolling not yet |
 | M5 — Configuration | Not started | `au-config` and CLI flags are placeholders |
 | M6 — Platform hardening + tabs | Planned | IME, Wayland scaling, ConPTY edge cases, tabs, multiple windows |
 | M7 — Quality & distribution | Planned | `vttest`/`esctest`, fuzzing, benchmarks, release packaging |
@@ -160,7 +160,7 @@ terminal semantics; memory is bounded everywhere.
 | `crates/au-pty` | PTY and child-process management: Unix and ConPTY backends, shell detection, reader threads |
 | `crates/au-render` | `wgpu` renderer: background/decoration quads, glyph atlases, cursor, damage-driven row buffers |
 | `crates/au-text` | System fonts, shaping, metrics, glyph cache and rasterization |
-| `crates/au-input` | Keyboard/mouse encoding for legacy and kitty protocols (placeholder; planned for M4) |
+| `crates/au-input` | Keyboard, mouse, paste and focus encoding (legacy VT now; kitty keyboard protocol later) |
 | `crates/au-config` | TOML configuration, themes, hot reload (placeholder; planned for M5) |
 | `docs/` | [VT support](docs/VT-SUPPORT.md), [platform notes](docs/PLATFORMS.md), [decision log](docs/DECISIONS.md) |
 | `assets/` | Logo mark and wordmark: `icon.svg`, `logo-light.svg`, `logo-dark.svg`, plus PNG exports |

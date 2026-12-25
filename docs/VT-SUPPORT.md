@@ -60,17 +60,17 @@ behavior; this table is the human-readable index.
 
 | Mode | Meaning | Status |
 |---|---|---|
-| 1 | Application cursor keys | tracked (key encoding: M4) |
+| 1 | Application cursor keys | supported (`au-input` key encoding) |
 | 6 | Origin mode | supported |
 | 7 | Autowrap (DECAWM) | supported |
 | 12 | Cursor blink | supported (530 ms phase, reset on input/output) |
 | 25 | Cursor visible | supported |
 | 47, 1047 | Alternate screen | supported |
 | 1049 | Alternate screen + cursor save | supported |
-| 1000, 1002, 1003 | Mouse reporting | tracked (events: M4) |
-| 1004 | Focus events | tracked (events: M4) |
-| 1006 | SGR mouse encoding | tracked (events: M4) |
-| 2004 | Bracketed paste | tracked (paste: M4) |
+| 1000, 1002, 1003 | Mouse reporting (press, drag, motion) | supported (`au-input` + `au-app` pointer mapping; legacy X10 bytes or SGR) |
+| 1004 | Focus events | supported (`ESC[I` / `ESC[O`) |
+| 1006 | SGR mouse encoding | supported |
+| 2004 | Bracketed paste | partial (encoder ready; clipboard paste UI in M4) |
 
 ### SGR
 
