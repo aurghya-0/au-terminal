@@ -13,21 +13,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use au_config::{Config, ConfigWatcher, Osc52Policy};
+use au_config::{Config, ConfigWatcher, OptionAsMeta, Osc52Policy};
 use au_core::{ClipboardRequest, MouseMode, Terminal};
 use au_input::{KeyModes, MouseAction, MouseButton, MouseEvent};
 use au_pty::{
-    DEFAULT_CAPACITY, PtySize, Session, ShellCommand, default_shell, spawn_reader_notifying,
+    DEFAULT_CAPACITY, ExitStatus, PtySize, Session, ShellCommand, default_shell,
+    spawn_reader_notifying,
 };
-use au_render::Renderer;
+use au_render::{Preedit, Renderer};
 use clipboard::Clipboard;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, ImePurpose, Window, WindowId};
 
 /// Time the cursor stays in each blink phase (xterm's default is 530 ms).
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
@@ -109,13 +110,61 @@ pub enum RunError {
     Shell(#[from] std::io::Error),
 }
 
+/// Maps a viewport cell to a cell on the live screen, rejecting rows that
+/// are only visible in scrollback.
+fn live_screen_cell(terminal: &Terminal, col: u16, view_row: u16) -> Option<(u16, u16)> {
+    let offset = u16::try_from(terminal.scroll_offset()).unwrap_or(u16::MAX);
+    let row = view_row.checked_sub(offset)?;
+    let screen = terminal.screen();
+    (row < screen.rows() && col < screen.cols()).then_some((col, row))
+}
+
+/// Encodes focus changes plus synthetic mouse releases for buttons still held
+/// when focus is lost, before the focus-out report.
+fn focus_report_bytes(
+    terminal: &Terminal,
+    focused: bool,
+    pressed: [bool; 3],
+    pointer: Option<(u16, u16)>,
+    modifiers_state: ModifiersState,
+) -> Vec<u8> {
+    let modes = terminal.screen().modes();
+    let mut bytes = Vec::new();
+    if !focused
+        && let Some((col, view_row)) = pointer
+        && let Some((col, row)) = live_screen_cell(terminal, col, view_row)
+    {
+        let modifiers = input::modifiers(modifiers_state);
+        let buttons = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
+        for (held, button) in pressed.into_iter().zip(buttons) {
+            if held {
+                let event = MouseEvent {
+                    button,
+                    action: MouseAction::Release,
+                    col,
+                    row,
+                    modifiers,
+                };
+                au_input::encode_mouse(event, modes, &mut bytes);
+            }
+        }
+    }
+    au_input::encode_focus(focused, modes, &mut bytes);
+    bytes
+}
+
 // The app tracks several independent UI flags (blink phase, drag state,
 // trace logging, clipboard policy); separate enums would not be clearer.
 #[allow(clippy::struct_excessive_bools)]
 struct App {
     window: Option<Arc<Window>>,
-    session: Option<Session>,
+    /// Shell output channel. Declared before `session` so it drops first on
+    /// window close: dropping the receiver unblocks a reader thread waiting
+    /// on a full bounded channel before the pseudoconsole closes.
     output: Option<Receiver<Vec<u8>>>,
+    session: Option<Session>,
+    /// Exit status of a shell whose final output is still being drained.
+    pending_exit: Option<ExitStatus>,
     terminal: Option<Terminal>,
     renderer: Option<Renderer>,
     /// Grid size last applied to the terminal and pty, to skip redundant
@@ -152,6 +201,10 @@ struct App {
     config_watcher: Option<ConfigWatcher>,
     /// OSC 52 requests waiting for a `y`/`n` answer under the `ask` policy.
     pending_osc52: Option<Vec<ClipboardRequest>>,
+    /// Inline IME composition overlay, if a composition is in progress.
+    preedit: Option<Preedit>,
+    /// Last cursor rectangle passed to the IME, to skip redundant updates.
+    ime_cursor_area: Option<(i32, i32, u32, u32)>,
     /// Title currently applied to the window, to avoid redundant updates.
     applied_title: String,
     /// URI of the hyperlink under the pointer, if any,
@@ -181,8 +234,9 @@ impl App {
         let (config_tx, config_events) = bounded(1);
         let mut app = Self {
             window: None,
-            session: None,
             output: None,
+            session: None,
+            pending_exit: None,
             terminal: None,
             renderer: None,
             grid_size: None,
@@ -201,6 +255,8 @@ impl App {
             config_tx,
             config_watcher: None,
             pending_osc52: None,
+            preedit: None,
+            ime_cursor_area: None,
             applied_title: "au".to_owned(),
             hover_link: None,
             selecting: false,
@@ -271,6 +327,9 @@ impl App {
             renderer.set_palette(palette);
             renderer.set_font(self.config.font.size, self.config.font.family.as_deref());
         }
+        if let Some(window) = &self.window {
+            apply_option_as_meta(window, self.config.general.option_as_meta);
+        }
         if !self.config.general.cursor_blink {
             self.blink_on = true;
         } else if !previous.general.cursor_blink {
@@ -302,6 +361,7 @@ impl App {
         });
         self.output = Some(output);
         self.session = Some(session);
+        self.pending_exit = None;
         Ok(())
     }
 
@@ -310,18 +370,28 @@ impl App {
     /// that the terminal queued responses for.
     fn drain_output(&mut self) {
         let mut changed = false;
+        let mut disconnected = false;
         if let Some(output) = &self.output {
-            while let Ok(chunk) = output.try_recv() {
-                changed = true;
-                let Some(terminal) = &mut self.terminal else {
-                    continue;
-                };
-                terminal.advance(&chunk);
-                if !terminal.responses().is_empty() {
-                    if let Some(session) = &mut self.session {
-                        let _ = session.write_all(terminal.responses());
+            loop {
+                match output.try_recv() {
+                    Ok(chunk) => {
+                        changed = true;
+                        let Some(terminal) = &mut self.terminal else {
+                            continue;
+                        };
+                        terminal.advance(&chunk);
+                        if !terminal.responses().is_empty() {
+                            if let Some(session) = &mut self.session {
+                                let _ = session.write_all(terminal.responses());
+                            }
+                            terminal.clear_responses();
+                        }
                     }
-                    terminal.clear_responses();
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
         }
@@ -330,7 +400,14 @@ impl App {
             self.sync_window_title();
             self.update_hover();
             self.reset_blink();
+            self.update_ime_cursor_area();
             self.request_redraw();
+        }
+        if disconnected {
+            self.output = None;
+            if let Some(status) = self.pending_exit.take() {
+                self.show_shell_exit(status);
+            }
         }
     }
 
@@ -381,6 +458,7 @@ impl App {
                 tracing::info!(
                     "OSC 52 clipboard request waiting for confirmation (y = allow, n = deny)"
                 );
+                self.apply_preedit(None);
                 self.pending_osc52 = Some(requests);
                 self.set_window_title(CLIPBOARD_PROMPT_TITLE);
             }
@@ -444,6 +522,83 @@ impl App {
             .unwrap_or("au")
             .to_owned();
         self.set_window_title(&title);
+    }
+
+    /// Handles an IME event: composition text is shown inline at the cursor;
+    /// committed text is sent to the shell as typed input.
+    fn handle_ime(&mut self, ime: Ime) {
+        match ime {
+            Ime::Enabled => self.update_ime_cursor_area(),
+            Ime::Preedit(text, cursor) => {
+                if self.pending_osc52.is_some() {
+                    self.apply_preedit(None);
+                    return;
+                }
+                if text.is_empty() {
+                    self.apply_preedit(None);
+                    return;
+                }
+                let moved = self
+                    .terminal
+                    .as_mut()
+                    .is_some_and(Terminal::scroll_to_bottom);
+                self.apply_preedit(Some(Preedit { text, cursor }));
+                self.update_ime_cursor_area();
+                if moved {
+                    self.request_redraw();
+                }
+            }
+            Ime::Commit(text) => {
+                self.apply_preedit(None);
+                if self.pending_osc52.is_some() || text.is_empty() {
+                    return;
+                }
+                self.write_input(text.as_bytes());
+            }
+            Ime::Disabled => self.apply_preedit(None),
+        }
+    }
+
+    /// Replaces the inline composition overlay shown over the cursor.
+    fn apply_preedit(&mut self, preedit: Option<Preedit>) {
+        if self.preedit == preedit {
+            return;
+        }
+        self.preedit = preedit;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_preedit(self.preedit.clone());
+        }
+        self.request_redraw();
+    }
+
+    /// Positions the IME candidate window at the terminal cursor cell.
+    fn update_ime_cursor_area(&mut self) {
+        let (Some(window), Some(renderer), Some(terminal)) =
+            (&self.window, &self.renderer, &self.terminal)
+        else {
+            return;
+        };
+        let (cell_width, cell_height) = renderer.cell_size();
+        let (grid_cols, grid_rows) = renderer.grid_size();
+        let cursor = terminal.screen().cursor();
+        let col = cursor.col.min(grid_cols.saturating_sub(1));
+        let row = cursor.row.min(grid_rows.saturating_sub(1));
+        let x = u32::from(col).saturating_mul(cell_width);
+        let y = u32::from(row).saturating_mul(cell_height);
+        let area = (
+            i32::try_from(x).unwrap_or(i32::MAX),
+            i32::try_from(y).unwrap_or(i32::MAX),
+            cell_width,
+            cell_height,
+        );
+        if self.ime_cursor_area == Some(area) {
+            return;
+        }
+        self.ime_cursor_area = Some(area);
+        window.set_ime_cursor_area(
+            PhysicalPosition::new(area.0, area.1),
+            PhysicalSize::new(area.2, area.3),
+        );
     }
 
     /// Forwards a key press to the shell, or handles terminal shortcuts.
@@ -796,14 +951,9 @@ impl App {
         let Some(terminal) = &self.terminal else {
             return;
         };
-        let offset = u16::try_from(terminal.scroll_offset()).unwrap_or(u16::MAX);
-        let Some(row) = view_row.checked_sub(offset) else {
+        let Some((col, row)) = live_screen_cell(terminal, col, view_row) else {
             return;
         };
-        let screen = terminal.screen();
-        if row >= screen.rows() || col >= screen.cols() {
-            return;
-        }
         let event = MouseEvent {
             button,
             action,
@@ -812,7 +962,7 @@ impl App {
             modifiers: input::modifiers(self.modifiers),
         };
         let mut bytes = Vec::new();
-        if au_input::encode_mouse(event, screen.modes(), &mut bytes) {
+        if au_input::encode_mouse(event, terminal.screen().modes(), &mut bytes) {
             self.write_input(&bytes);
         }
     }
@@ -856,33 +1006,47 @@ impl App {
 
     /// Applies the renderer's current grid size to the terminal and the pty.
     fn sync_grid_size(&mut self) {
-        let Some(renderer) = &self.renderer else {
-            return;
-        };
-        let (cols, rows) = renderer.grid_size();
-        if self.grid_size == Some((cols, rows)) {
-            return;
+        if let Some(renderer) = &self.renderer {
+            let (cols, rows) = renderer.grid_size();
+            if self.grid_size != Some((cols, rows)) {
+                self.grid_size = Some((cols, rows));
+                let size = PtySize::new(rows, cols);
+                if let Some(terminal) = &mut self.terminal {
+                    terminal.resize(size.cols, size.rows);
+                }
+                if let Some(session) = &mut self.session {
+                    let _ = session.resize(size);
+                }
+            }
         }
-        self.grid_size = Some((cols, rows));
-        let size = PtySize::new(rows, cols);
-        if let Some(terminal) = &mut self.terminal {
-            terminal.resize(size.cols, size.rows);
-        }
-        if let Some(session) = &mut self.session {
-            let _ = session.resize(size);
-        }
+        self.update_ime_cursor_area();
     }
 
     /// Reaps the shell once it exits.
+    ///
+    /// Dropping the session closes the pseudoconsole, which makes the
+    /// console host flush whatever output it still has queued and then close
+    /// the output pipe. The receiver stays alive and keeps draining to EOF so
+    /// the shell's final output is not lost; the exit title is applied once
+    /// the channel disconnects.
     fn poll_shell_exit(&mut self) {
         let Some(session) = &mut self.session else {
             return;
         };
-        if let Ok(Some(status)) = session.child().try_wait() {
-            self.session = None;
-            self.output = None;
-            self.set_window_title(&format!("au — shell exited ({status:?})"));
+        let Ok(Some(status)) = session.child().try_wait() else {
+            return;
+        };
+        self.session = None;
+        if self.output.is_none() {
+            self.show_shell_exit(status);
+        } else {
+            self.pending_exit = Some(status);
         }
+    }
+
+    /// Shows the final exit status in the window title.
+    fn show_shell_exit(&mut self, status: ExitStatus) {
+        self.set_window_title(&shell_exit_title(status));
     }
 
     fn handle_resize(&mut self, size: PhysicalSize<u32>) {
@@ -983,16 +1147,24 @@ impl App {
     }
 
     fn handle_focus(&mut self, focused: bool) {
+        let pointer = self.pointer_cell().or_else(|| self.pointer_cell_clamped());
+        let bytes = self.terminal.as_ref().map_or_else(Vec::new, |terminal| {
+            focus_report_bytes(
+                terminal,
+                focused,
+                self.mouse_pressed,
+                pointer,
+                self.modifiers,
+            )
+        });
         if !focused {
             self.mouse_pressed = [false; 3];
             self.selecting = false;
             self.selection_dragged = false;
+            self.last_click = None;
+            self.apply_preedit(None);
         }
-        let mut bytes = Vec::new();
-        let report = self.terminal.as_ref().is_some_and(|terminal| {
-            au_input::encode_focus(focused, terminal.screen().modes(), &mut bytes)
-        });
-        if report {
+        if !bytes.is_empty() {
             self.write_raw_input(&bytes);
         }
     }
@@ -1001,11 +1173,13 @@ impl App {
         let started = Instant::now();
         let config_blink = self.config.general.cursor_blink;
         let blink_on = self.blink_on;
+        let preedit_active = self.preedit.is_some();
         let presented =
             if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &mut self.terminal) {
                 let modes = *terminal.screen().modes();
-                let cursor_visible =
-                    modes.cursor_visible && (!modes.cursor_blink || !config_blink || blink_on);
+                let cursor_visible = modes.cursor_visible
+                    && (!modes.cursor_blink || !config_blink || blink_on)
+                    && !preedit_active;
                 let presented = renderer.draw(terminal, cursor_visible);
                 if presented {
                     terminal.clear_damage();
@@ -1038,6 +1212,9 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
+        window.set_ime_allowed(true);
+        window.set_ime_purpose(ImePurpose::Terminal);
+        apply_option_as_meta(&window, self.config.general.option_as_meta);
 
         let size = window.inner_size();
         let renderer = match Renderer::new(
@@ -1066,6 +1243,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         self.window = Some(window);
         self.sync_window_title();
+        self.update_ime_cursor_area();
         self.request_redraw();
     }
 
@@ -1093,6 +1271,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseInput { state, button, .. } => self.handle_mouse_input(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.handle_mouse_wheel(delta),
             WindowEvent::Focused(focused) => self.handle_focus(focused),
+            WindowEvent::Ime(ime) => self.handle_ime(ime),
             WindowEvent::RedrawRequested => self.handle_redraw(),
             _ => {}
         }
@@ -1126,6 +1305,30 @@ impl ApplicationHandler<UserEvent> for App {
 
 /// Window title shown while the `ask` clipboard policy waits for an answer.
 const CLIPBOARD_PROMPT_TITLE: &str = "au — allow clipboard access? (y = allow, n = deny)";
+
+/// Applies the macOS Option-as-Meta mode to a window.
+#[cfg(target_os = "macos")]
+fn apply_option_as_meta(window: &Window, mode: OptionAsMeta) {
+    use winit::platform::macos::{OptionAsAlt, WindowExtMacOS};
+    window.set_option_as_alt(match mode {
+        OptionAsMeta::None => OptionAsAlt::None,
+        OptionAsMeta::Left => OptionAsAlt::OnlyLeft,
+        OptionAsMeta::Right => OptionAsAlt::OnlyRight,
+        OptionAsMeta::Both => OptionAsAlt::Both,
+    });
+}
+
+/// Option-as-Meta only affects macOS; other platforms accept the setting.
+#[cfg(not(target_os = "macos"))]
+fn apply_option_as_meta(_window: &Window, _mode: OptionAsMeta) {}
+
+/// Window title shown after the shell exits and its output drained.
+fn shell_exit_title(status: ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("au — shell exited (code {code})"),
+        None => "au — shell exited (terminated)".to_owned(),
+    }
+}
 
 /// Builds the shell command from configuration: explicit shell and args, or
 /// the auto-detected platform shell; an optional working directory is
@@ -1185,11 +1388,14 @@ pub fn run(options: Options) -> Result<(), RunError> {
 mod tests {
     use std::path::PathBuf;
 
-    use au_config::{Color, Config};
+    use au_config::{Color, Config, Osc52Policy};
+    use au_core::Terminal;
+    use winit::keyboard::ModifiersState;
 
-    use au_config::Osc52Policy;
-
-    use super::{Overrides, default_shell, renderer_config, shell_command};
+    use super::{
+        ExitStatus, Overrides, default_shell, focus_report_bytes, live_screen_cell,
+        renderer_config, shell_command, shell_exit_title,
+    };
 
     #[test]
     fn shell_command_uses_configured_shell_args_and_directory() {
@@ -1228,6 +1434,99 @@ mod tests {
             Some(PathBuf::from("/tmp/override"))
         );
         assert_eq!(config.clipboard.osc52, Osc52Policy::Allow);
+    }
+
+    #[test]
+    fn focus_loss_releases_held_buttons_before_focus_out() {
+        let mut terminal = Terminal::new(10, 3, 10);
+        terminal.advance(b"\x1b[?1000h\x1b[?1006h\x1b[?1004h");
+        let held = [true, true, false];
+        let bytes = focus_report_bytes(&terminal, false, held, Some((1, 2)), ModifiersState::SHIFT);
+        assert_eq!(bytes.as_slice(), b"\x1b[<4;2;3m\x1b[<5;2;3m\x1b[O");
+        let bytes = focus_report_bytes(&terminal, true, held, Some((1, 2)), ModifiersState::SHIFT);
+        assert_eq!(bytes.as_slice(), b"\x1b[I");
+    }
+
+    #[test]
+    fn focus_loss_respects_focus_and_mouse_modes() {
+        let mut terminal = Terminal::new(10, 2, 10);
+        let bytes = focus_report_bytes(
+            &terminal,
+            false,
+            [true; 3],
+            Some((0, 0)),
+            ModifiersState::empty(),
+        );
+        assert_eq!(bytes, b"");
+        terminal.advance(b"\x1b[?1000h\x1b[?1004h");
+        let bytes = focus_report_bytes(
+            &terminal,
+            false,
+            [true, false, false],
+            Some((0, 0)),
+            ModifiersState::empty(),
+        );
+        assert_eq!(bytes.as_slice(), b"\x1b[M#!!\x1b[O");
+        terminal.advance(b"\x1b[?1006h");
+        let bytes = focus_report_bytes(
+            &terminal,
+            false,
+            [false, true, false],
+            Some((2, 1)),
+            ModifiersState::empty(),
+        );
+        assert_eq!(bytes.as_slice(), b"\x1b[<1;3;2m\x1b[O");
+        terminal.advance(b"\x1b[?1004l");
+        let bytes = focus_report_bytes(
+            &terminal,
+            false,
+            [false, false, true],
+            Some((2, 1)),
+            ModifiersState::empty(),
+        );
+        assert_eq!(bytes.as_slice(), b"\x1b[<2;3;2m");
+    }
+
+    #[test]
+    fn focus_loss_does_not_report_scrollback_rows() {
+        let mut terminal = Terminal::new(10, 2, 10);
+        terminal.advance(b"a\r\nb\r\nc\r\nd");
+        terminal.advance(b"\x1b[?1000h\x1b[?1006h\x1b[?1004h");
+        assert!(terminal.scroll_view_up(1));
+        assert_eq!(live_screen_cell(&terminal, 0, 0), None);
+        assert_eq!(live_screen_cell(&terminal, 0, 1), Some((0, 0)));
+        let bytes = focus_report_bytes(
+            &terminal,
+            false,
+            [true, false, false],
+            Some((0, 0)),
+            ModifiersState::empty(),
+        );
+        assert_eq!(bytes.as_slice(), b"\x1b[O");
+        let bytes = focus_report_bytes(
+            &terminal,
+            false,
+            [true, false, false],
+            Some((0, 1)),
+            ModifiersState::empty(),
+        );
+        assert_eq!(bytes.as_slice(), b"\x1b[<0;1;1m\x1b[O");
+    }
+
+    #[test]
+    fn shell_exit_title_names_the_exit_code() {
+        assert_eq!(
+            shell_exit_title(ExitStatus::new(Some(7))),
+            "au — shell exited (code 7)"
+        );
+        assert_eq!(
+            shell_exit_title(ExitStatus::new(Some(-1))),
+            "au — shell exited (code -1)"
+        );
+        assert_eq!(
+            shell_exit_title(ExitStatus::new(None)),
+            "au — shell exited (terminated)"
+        );
     }
 
     #[test]

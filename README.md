@@ -47,7 +47,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 | M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction via full reset, `--trace` frame timings; offscreen partial redraws deferred (full-frame replay measured at ~59 fps full-screen scroll) |
 | M4 — Interaction | Nearly done | `au-input` legacy key encoding, mouse reporting (1000/1002/1003, legacy + SGR), focus and bracketed-paste encoding; scrollback viewport (wheel/keys), selection (drag/double/triple click), copy/paste, OSC 8 hover/Ctrl-click and OSC 52 policy; remaining: manual daily-driver pass on Linux/macOS, kitty keyboard protocol later |
 | M5 — Configuration | Done | Validated `au-config` schema, per-OS paths, theme files, CLI flags (`--config`, `--shell`, `--working-dir`, `--log-level`, `--help`, `--version`) wired through app/renderer/PTY; hot reload of theme/font/OSC 52 policy/cursor blink/wheel lines |
-| M6 — Platform hardening + tabs | Planned | IME, Wayland scaling, ConPTY edge cases, tabs, multiple windows |
+| M6 — Platform hardening + tabs | In progress | ConPTY edge cases done (alt-screen resize, exit codes/final output drain, redraw-storm backpressure with tests); IME preedit/commit, dead keys and macOS Option-as-Meta config implemented (CJK manual pass pending); focus reporting (1004) sends focus-in/out and releases held mouse buttons on focus loss; remaining Wayland scaling, X11 clipboard selection, tabs, multiple windows |
 | M7 — Quality & distribution | Planned | `vttest`/`esctest`, fuzzing, benchmarks, release packaging |
 
 ## Features
@@ -99,6 +99,12 @@ queries, tabs/splits, image protocols.
 - OSC 52 clipboard: denied by default; configure `clipboard.osc52 =
   "allow"` / `"ask"` or pass `--allow-osc52` (payload capped at 256 KiB,
   bounded request queue).
+- IME: composition is drawn inline at the cursor with an underline (the IME
+  cursor range reversed, normal cursor hidden); committed text is sent as
+  UTF-8 input, and the candidate window follows the cursor cell. Dead keys
+  compose through the same preedit/commit path where the platform requires
+  IME (macOS), and macOS Option-as-Meta is configured with
+  `general.option_as_meta`.
 
 ### Renderer and text (`au-render`, `au-text`)
 
@@ -292,10 +298,11 @@ shell = "pwsh.exe"          # omit to auto-detect
 shell_args = ["-NoLogo"]
 working_directory = "~"     # leading ~ is expanded
 scrollback = 10000          # 0 disables scrollback (max 1,000,000)
-cursor_blink = true
-wheel_scroll_lines = 3      # 1..=100
+ cursor_blink = true
+ wheel_scroll_lines = 3      # 1..=100
+option_as_meta = "none"     # macOS: "none" | "left" | "right" | "both"
 
-[font]
+ [font]
 family = "Cascadia Mono"    # omit for the system monospace family
 size = 16.0                 # 4.0..=128.0 (integer or float)
 
@@ -321,11 +328,12 @@ Precedence is built-in defaults < theme file < inline `[colors]`; missing keys
 keep defaults and unknown keys are rejected.
 
 **Hot reload:** editing the config file or its theme file applies theme colors,
-font size/family, OSC 52 policy, cursor blinking and wheel-scroll lines to the
-running window without restarting. Invalid or half-written saves log a warning
-and keep the previous good configuration; fixing the file applies on the next
-save. CLI overrides (`--shell`, `--working-dir`, `--allow-osc52`) keep winning
-after a reload. Changing `shell`, `working_directory` or `scrollback` while
+font size/family, OSC 52 policy, cursor blinking, wheel-scroll lines and
+macOS Option-as-Meta to the running window without restarting. Invalid or
+half-written saves log a warning and keep the previous good configuration;
+fixing the file applies on the next save. CLI overrides (`--shell`,
+`--working-dir`, `--allow-osc52`) keep winning after a reload. Changing
+`shell`, `working_directory` or `scrollback` while
 running takes effect on the next launch. Creating a missing config directory or
 file is picked up (the watcher follows the nearest existing ancestor);
 symlinked configs whose target directory is not watched may need a restart.

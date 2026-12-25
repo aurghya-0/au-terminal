@@ -30,6 +30,8 @@ use std::mem::size_of;
 use au_core::{Attrs, Cell, Color, Terminal, Underline, Viewport};
 use au_text::{DEFAULT_FONT_SIZE, FontSystem, Metrics, Style};
 use bytemuck::{Pod, Zeroable};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// Atlas texture edge length in pixels.
 const ATLAS_SIZE: u32 = 2048;
@@ -115,6 +117,26 @@ impl Default for RendererConfig {
             palette: Palette::default(),
         }
     }
+}
+
+/// Inline IME composition text drawn over the cells at the cursor.
+///
+/// The renderer owns no terminal semantics: this is presentation-only state
+/// supplied by the application while an input method is composing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Preedit {
+    /// Composition text in UTF-8.
+    pub text: String,
+    /// Byte range `(start, end)` of the IME cursor/selection inside `text`.
+    pub cursor: Option<(usize, usize)>,
+}
+
+/// One cell of the laid-out composition overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreeditCell {
+    row: u16,
+    col: u16,
+    cell: Cell,
 }
 
 /// Errors from renderer setup.
@@ -526,6 +548,10 @@ pub struct Renderer {
     /// Used to rebuild the cursor's row(s) when blink or visibility changes
     /// without the grid itself being damaged.
     last_cursor: Option<(u16, u16)>,
+    /// Inline IME composition overlay supplied by the application.
+    preedit: Option<Preedit>,
+    /// Cells laid out for the previous frame's overlay, sorted by position.
+    preedit_cells: Vec<PreeditCell>,
 
     mask_atlas: Atlas,
     color_atlas: Atlas,
@@ -625,6 +651,8 @@ impl Renderer {
             queue,
             config,
             last_cursor: None,
+            preedit: None,
+            preedit_cells: Vec::new(),
             mask_atlas,
             color_atlas,
             simple_glyphs: empty_glyph_cache(),
@@ -693,6 +721,17 @@ impl Renderer {
         }
         self.evict_glyph_caches();
         self.invalidate_all_rows();
+        true
+    }
+
+    /// Replaces the inline IME composition overlay. The next draw repaints
+    /// the rows occupied by the old or new overlay and restores the cells
+    /// underneath when it is cleared.
+    pub fn set_preedit(&mut self, preedit: Option<Preedit>) -> bool {
+        if self.preedit == preedit {
+            return false;
+        }
+        self.preedit = preedit;
         true
     }
 
@@ -783,7 +822,8 @@ impl Renderer {
         } else {
             None
         };
-        self.update_rows(&view, layout, layout_changed, cursor);
+        let preedit_dirty = self.update_preedit(&view);
+        self.update_rows(&view, layout, layout_changed, cursor, &preedit_dirty);
         self.mask_atlas.upload(&self.queue);
         self.color_atlas.upload(&self.queue);
 
@@ -874,6 +914,27 @@ impl Renderer {
         }
     }
 
+    /// Lays out the composition overlay at the live cursor and returns the
+    /// rows whose contents the overlay added, removed or moved.
+    fn update_preedit(&mut self, view: &Viewport<'_>) -> Vec<u16> {
+        let cells =
+            self.preedit
+                .as_ref()
+                .zip(view.cursor())
+                .map_or_else(Vec::new, |(preedit, origin)| {
+                    layout_preedit(preedit, (origin.row, origin.col), view.cols(), view.rows())
+                });
+        let mut dirty = Vec::new();
+        if cells != self.preedit_cells {
+            dirty.extend(self.preedit_cells.iter().map(|cell| cell.row));
+            dirty.extend(cells.iter().map(|cell| cell.row));
+            dirty.sort_unstable();
+            dirty.dedup();
+            self.preedit_cells = cells;
+        }
+        dirty
+    }
+
     /// Rebuilds and uploads the row buffers for the damaged rows.
     ///
     /// If either glyph atlas overflows while rasterizing, every cached glyph
@@ -884,6 +945,7 @@ impl Renderer {
         layout: Layout,
         layout_changed: bool,
         cursor: Option<(u16, u16)>,
+        preedit_dirty: &[u16],
     ) {
         let damage = view.damage();
         let mut rebuild_all = layout_changed || damage.is_full();
@@ -907,6 +969,13 @@ impl Renderer {
                         if row < layout.rows && !damage.includes(row) {
                             self.rebuild_row(view, cursor, row);
                         }
+                    }
+                }
+                // Composition overlay changes do not mark terminal damage;
+                // repaint only the rows the old or new overlay covers.
+                for &row in preedit_dirty {
+                    if row < layout.rows && !damage.includes(row) {
+                        self.rebuild_row(view, cursor, row);
                     }
                 }
             }
@@ -954,7 +1023,8 @@ impl Renderer {
         let selection = view.selection_span(row);
 
         for col in 0..layout.cols {
-            let cell = view.cell(row, col);
+            let overlay = self.preedit_cell(row, col);
+            let cell = overlay.as_ref().unwrap_or_else(|| view.cell(row, col));
             let (mut fg, mut bg) = (
                 color(cell.fg, palette.foreground, &palette.palette, srgb_target),
                 color(cell.bg, palette.background, &palette.palette, srgb_target),
@@ -1033,6 +1103,14 @@ impl Renderer {
         }
 
         self.upload_row(row);
+    }
+
+    /// The composition overlay cell at `(row, col)`, if any.
+    fn preedit_cell(&self, row: u16, col: u16) -> Option<Cell> {
+        self.preedit_cells
+            .binary_search_by_key(&(row, col), |cell| (cell.row, cell.col))
+            .ok()
+            .map(|index| self.preedit_cells[index].cell.clone())
     }
 
     /// Uploads the pending instance lists into one row's buffers.
@@ -1524,14 +1602,86 @@ fn clip_y(y: f32, height: f32) -> f32 {
     1.0 - y / height * 2.0
 }
 
+/// Lays out the composition overlay starting at `origin`, wrapping at the
+/// right edge and clipping at the bottom. Grapheme clusters become cells
+/// (wide clusters occupy two cells, with a wide-tail cell for the second)
+/// styled with a single underline; the IME cursor byte range is reversed.
+fn layout_preedit(preedit: &Preedit, origin: (u16, u16), cols: u16, rows: u16) -> Vec<PreeditCell> {
+    if preedit.text.is_empty() || cols == 0 || rows == 0 {
+        return Vec::new();
+    }
+    let (cursor_start, cursor_end) = preedit.cursor.unwrap_or((usize::MAX, usize::MAX));
+    let mut cells = Vec::new();
+    let mut row = origin.0;
+    let mut col = origin.1;
+    for (offset, cluster) in preedit.text.grapheme_indices(true) {
+        let width = cluster.width().min(2);
+        if width == 0 {
+            continue;
+        }
+        let width = u16::try_from(width).unwrap_or(1);
+        if col >= cols || u32::from(col) + u32::from(width) > u32::from(cols) {
+            row = row.saturating_add(1);
+            col = 0;
+        }
+        if row >= rows {
+            break;
+        }
+        let width = width.min(cols - col);
+        let highlighted = cursor_end > cursor_start
+            && offset < cursor_end
+            && offset + cluster.len() > cursor_start;
+        let attrs = Attrs {
+            underline: Underline::Single,
+            reverse: highlighted,
+            ..Attrs::default()
+        };
+        let mut chars = cluster.chars();
+        let ch = chars.next().unwrap_or(' ');
+        let rest = chars.as_str();
+        cells.push(PreeditCell {
+            row,
+            col,
+            cell: Cell {
+                ch,
+                fg: Color::Default,
+                bg: Color::Default,
+                attrs,
+                wide_tail: false,
+                extra: (!rest.is_empty()).then(|| Box::new(rest.to_owned())),
+                width: u8::try_from(width).unwrap_or(1),
+                link: None,
+            },
+        });
+        for tail in 1..width {
+            cells.push(PreeditCell {
+                row,
+                col: col + tail,
+                cell: Cell {
+                    ch: ' ',
+                    fg: Color::Default,
+                    bg: Color::Default,
+                    attrs,
+                    wide_tail: true,
+                    extra: None,
+                    width: 1,
+                    link: None,
+                },
+            });
+        }
+        col += width;
+    }
+    cells
+}
+
 #[cfg(test)]
 mod tests {
     use au_core::Screen;
     use au_text::Metrics;
 
     use super::{
-        ATLAS_SIZE, Attrs, BASIC_COLORS, CellBox, DEFAULT_FONT_SIZE, Layout, Palette, Shelf,
-        Underline, clamp_scale, font_size_for, indexed, is_srgb_format, output_color,
+        ATLAS_SIZE, Attrs, BASIC_COLORS, CellBox, DEFAULT_FONT_SIZE, Layout, Palette, Preedit,
+        Shelf, Underline, clamp_scale, font_size_for, indexed, is_srgb_format, output_color,
         preferred_format, push_decorations, srgb_to_linear, visible_cell_count,
     };
 
@@ -1550,6 +1700,58 @@ mod tests {
         custom[1] = [0.5, 0.25, 0.125, 1.0];
         assert_eq!(indexed(1, &custom), [0.5, 0.25, 0.125, 1.0]);
         assert_eq!(indexed(232, &custom), indexed(232, &BASIC_COLORS));
+    }
+
+    #[test]
+    fn preedit_lays_out_clusters_and_wraps_at_the_edge() {
+        let preedit = Preedit {
+            text: "abあe\u{301}".to_owned(),
+            cursor: None,
+        };
+        // Start at the second-to-last cell of a 4-column row: "a" and "b"
+        // fill the row, then the wide kana wraps and occupies two cells.
+        let cells = super::layout_preedit(&preedit, (0, 2), 4, 2);
+        let positions: Vec<_> = cells.iter().map(|cell| (cell.row, cell.col)).collect();
+        assert_eq!(positions, [(0, 2), (0, 3), (1, 0), (1, 1), (1, 2)]);
+        assert!(
+            cells
+                .iter()
+                .all(|cell| cell.cell.attrs.underline == Underline::Single)
+        );
+        assert!(!cells[2].cell.wide_tail && cells[2].cell.width == 2);
+        assert!(cells[3].cell.wide_tail);
+        // The combining sequence stays one cluster in the last cell.
+        assert_eq!(cells[4].cell.ch, 'e');
+        assert_eq!(
+            cells[4].cell.extra.as_deref().map(String::as_str),
+            Some("\u{301}")
+        );
+        assert!(!cells[2].cell.attrs.reverse);
+    }
+
+    #[test]
+    fn preedit_highlights_cursor_bytes_and_clips_at_bottom() {
+        let preedit = Preedit {
+            text: "あい".to_owned(),
+            cursor: Some((3, 6)),
+        };
+        let cells = super::layout_preedit(&preedit, (0, 0), 4, 2);
+        assert_eq!(cells.len(), 4);
+        assert!(!cells[0].cell.attrs.reverse);
+        assert!(!cells[1].cell.attrs.reverse);
+        assert!(cells[2].cell.attrs.reverse);
+        assert!(cells[3].cell.attrs.reverse);
+
+        // Starting at the last two columns of the bottom row, "い" would wrap
+        // onto the row below the bottom edge and is clipped.
+        let clipped = super::layout_preedit(&preedit, (0, 2), 4, 1);
+        assert_eq!(clipped.len(), 2);
+        assert!(clipped.iter().all(|cell| cell.row == 0));
+        let empty = Preedit::default();
+        assert_eq!(
+            super::layout_preedit(&empty, (0, 0), 4, 2),
+            Vec::<super::PreeditCell>::new()
+        );
     }
 
     #[test]

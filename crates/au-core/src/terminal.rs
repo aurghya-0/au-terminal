@@ -1218,6 +1218,22 @@ mod tests {
         assert!(dump.starts_with("main"), "screen restored: {dump}");
     }
 
+    #[test]
+    fn focus_reporting_1004_toggles_and_survives_screen_switches() {
+        let mut terminal = Terminal::new(10, 2, 10);
+        assert!(!terminal.screen().modes().focus_events);
+        terminal.advance(b"\x1b[?1004h");
+        assert!(terminal.screen().modes().focus_events);
+        terminal.advance(b"\x1b[?1049h");
+        assert!(terminal.screen().modes().focus_events);
+        terminal.advance(b"\x1b[?1004l");
+        assert!(!terminal.screen().modes().focus_events);
+        terminal.advance(b"\x1b[?1049l");
+        assert!(!terminal.screen().modes().focus_events);
+        terminal.advance(b"\x1b[?1004h\x1bc");
+        assert!(!terminal.screen().modes().focus_events);
+    }
+
     fn run_cursor_row(terminal: &Terminal) -> u16 {
         terminal.screen().cursor().row
     }

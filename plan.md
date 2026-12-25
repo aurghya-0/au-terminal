@@ -243,10 +243,21 @@ Three phases:
   and non-fatal. Fixed constants (960×640 initial window, 500 ms multi-click
   window, 530 ms blink phase) remain documented in the README.
 
-### M6 — Platform hardening + tabs
-- ConPTY edge cases (resize during alt screen, exit codes, redraw storms).
-- IME support (CJK preedit), dead keys, Option-as-Meta on macOS.
-- Wayland fractional scaling, X11 clipboard selection, focus reporting.
+### M6 — Platform hardening + tabs (in progress)
+- ✅ ConPTY edge cases: resize during the alternate screen (child sees the
+  new size, repaint stays consistent, primary screen restored), signed 32-bit
+  exit codes, trailing output drained after closing the pseudoconsole, and
+  redraw-storm backpressure with prompt session teardown; tests in
+  `au-pty`/`au-app` (`crates/au-app/tests/conpty_edges.rs`).
+- ✅ IME support: composition preedit drawn inline at the cursor through an
+  `au-render` overlay (grapheme-aware, wraps/clips, IME cursor reversed),
+  commit sent as UTF-8 input, candidate window anchored to the cursor cell;
+  dead keys compose through IME/commit (macOS) or translated key text
+  (Windows/X11); macOS Option-as-Meta configured by
+  `general.option_as_meta = "none" | "left" | "right" | "both"` and applied
+  live. Manual CJK/dead-key pass remains in `docs/DAILY-DRIVER.md`.
+- ✅ Focus reporting: DECSET 1004 `ESC[I` / `ESC[O` wired through `au-app` focus handling; focus loss synthesizes releases for held mouse buttons before focus-out (respecting the active mouse mode and legacy/SGR encoding, rejecting scrollback-only rows) and clears drag/selection/multi-click/IME state. Tests in `au-core` (1004 toggle, alt-screen carry, RIS clear) and `au-app`; live Windows check verified focus in/out and held-button release on focus loss (via WSL pty probe); Linux/macOS manual pass remains in `docs/DAILY-DRIVER.md`.
+- Wayland fractional scaling, X11 clipboard selection.
 - Tabs + multiple windows.
 - **Exit:** bug list from real usage on all three OSes burned down; no known crashes.
 

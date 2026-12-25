@@ -13,7 +13,7 @@ server/terminal host and pass/fail notes per platform.
 
 | Platform | Last checked | Notes |
 |---|---|---|
-| Windows 11 ARM64 | 2026-12-25 (partial) | Core render, scrollback (`PageUp`, wheel, `Shift+End`), selection highlight/copy, paste, OSC 52 policies, OSC 8 rendering, and M5 config/CLI/hot-reload checks verified; remaining mouse-reporting matrix, double/triple click, hover/Ctrl-click launch, IME, DPI moved monitors |
+| Windows 11 ARM64 | 2026-12-25 (partial) | Core render, scrollback (`PageUp`, wheel, `Shift+End`), selection highlight/copy, paste, OSC 52 policies, OSC 8 rendering, M5 config/CLI/hot-reload, and focus reporting (1004 focus in/out + held-button release on focus loss) verified; remaining mouse-reporting matrix (drag/wheel/legacy), double/triple click, hover/Ctrl-click launch, IME, DPI moved monitors |
 | Linux (X11 + Wayland) | Not yet run | CI compile/tests only so far |
 | macOS | Not yet run | CI compile/tests only so far |
 
@@ -139,7 +139,7 @@ server/terminal host and pass/fail notes per platform.
 - [ ] Wheel reports `WheelUp`/`WheelDown` to reporting apps instead of
       scrolling scrollback; after the app disables mouse mode, selection and
       scrollback work again.
-- [ ] Mode 1004 focus events send `ESC[I` / `ESC[O` on focus change; losing
+- [x] Mode 1004 focus events send `ESC[I` / `ESC[O` on focus change; losing
       focus releases held mouse buttons/drag state.
 - [ ] Pointer coordinates stay correct after window margins, DPI scaling and
       scrolling back (scrollback rows are not reported as screen cells).
@@ -167,8 +167,11 @@ server/terminal host and pass/fail notes per platform.
 - [ ] OSC 8 launcher uses `rundll32 url.dll,FileProtocolHandler` (no `cmd.exe`
       window flash, no metacharacter execution); verify with a URI containing
       `&`/`;`/`%` characters (they must be ignored/rejected if unsafe).
-- [ ] IME preedit is not implemented yet (M6); note any input-method issues
-      for CJK/Japanese/Korean sessions.
+- [ ] Switch to a CJK/Japanese/Korean IME and compose text: preedit appears
+      inline at the cursor, underlined, with the IME cursor range reversed and
+      no normal block cursor; the candidate window should follow the cursor
+      cell. Commit sends the text to the shell; Escape cancels cleanly and
+      restores the cells under the preedit.
 - [ ] Windows Terminal/ConPTY host doesn't leak output to the parent console
       when launched from a terminal or IDE.
 
@@ -186,8 +189,13 @@ server/terminal host and pass/fail notes per platform.
 - [ ] `Cmd+C` / `Cmd+V` and `Cmd`+click on links work; `Ctrl+Shift` variants
       also work for non-Mac keyboards.
 - [ ] `open` opens OSC 8 links.
-- [ ] AppKit/Cmd+Q/window close behavior quits cleanly; Option-as-Meta is not
-      implemented yet (M6), note any keyboard issues.
+- [ ] AppKit/Cmd+Q/window close behavior quits cleanly.
+- [ ] Option-as-Meta: with `general.option_as_meta = "none"` (default),
+      Option composes characters/dead keys; with `"left"`/`"right"`/`"both"`
+      the selected Option key acts as Meta (`ESC` prefix, e.g. Option+B on
+      `bash`/`zsh` moves back a word); changing the value reloads live.
+- [ ] Dead keys (e.g. Option+E then E on a US layout) compose `é` and show
+      preedit while pending.
 - [ ] Retina scaling and moving between Retina/non-Retina displays re-measure
       fonts and rebuild the grid.
 - [ ] Verify shell uses `$SHELL` (zsh) and job cleanup kills child process

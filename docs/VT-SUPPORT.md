@@ -68,7 +68,7 @@ behavior; this table is the human-readable index.
 | 47, 1047 | Alternate screen | supported |
 | 1049 | Alternate screen + cursor save | supported |
 | 1000, 1002, 1003 | Mouse reporting (press, drag, motion) | supported (`au-input` + `au-app` pointer mapping; legacy X10 bytes or SGR) |
-| 1004 | Focus events | supported (`ESC[I` / `ESC[O`) |
+| 1004 | Focus events | supported (`ESC[I` / `ESC[O`; loss also releases held mouse buttons first) |
 | 1006 | SGR mouse encoding | supported |
 | 2004 | Bracketed paste | supported (`au-input` paste encoding + Ctrl+Shift+V / Cmd+V / Shift+Insert) |
 

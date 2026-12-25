@@ -196,6 +196,8 @@ dependencies = [
  "pollster",
  "thiserror 2.0.23",
  "tracing",
+ "unicode-segmentation",
+ "unicode-width",
  "wgpu",
 ]
 

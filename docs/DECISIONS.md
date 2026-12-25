@@ -650,3 +650,154 @@ trigger; both are documented in `docs/PLATFORMS.md`. Tests cover config and
 theme write events, rapid write settling, missing-directory creation,
 unrelated-file filtering and override precedence. A live Windows pass on
 2026-12-25 found the truncate-before-write race, which the debounce fixes.
+
+---
+
+## 0015: ConPTY edge cases — exit drain order, alt-screen resize, storms
+
+**Date:** 2026-12-25 · **Milestone:** M6
+
+**Context:** Validating the three ConPTY edge cases in `plan.md` §7 (resize
+during the alternate screen, exit codes, redraw storms) exposed one real bug:
+on Windows the output pipe does not reach EOF when the child exits; the
+console host keeps it open until `ClosePseudoConsole`. `au-app` dropped the
+session and the output receiver together on exit, discarding output that the
+console host still had queued (empirically, a trailing marker and the
+`ESC[?25h` cursor restore). The bounded reader also had no wakeup on EOF, so
+the event loop could not tell an empty queue from a closed pipe.
+
+**Decision:**
+- `spawn_reader_notifying` drops its channel sender before its final
+  `notify()`, so a wakeup caused by EOF observes `TryRecvError::Disconnected`.
+  Non-notifying `spawn_reader` keeps the same drain behaviour.
+- `au-app` keeps the output receiver after signaling shell exit: `try_wait`
+  drops the `Session` (closing the pseudoconsole, which flushes pending output
+  and lets the console host exit), records the status in `pending_exit`, and
+  `drain_output` keeps feeding the terminal until the receiver disconnects,
+  then shows the exit title. `output` is declared before `session` in `App`
+  so a window close drops the receiver first and unblocks a reader thread
+  parked on a full bounded channel before closing the pseudoconsole.
+- Exit titles are formatted as `au — shell exited (code N)` (or
+  `(terminated)` when no code is reported) instead of `Debug` output; Win32
+  exit codes keep their signed 32-bit bit pattern (`exit /b -1` → `-1`).
+- Resize during the alternate screen needs no pty-side workaround: ConPTY
+  accepts `ResizePseudoConsole` on the alt screen, the child observes the new
+  dimensions, ConPTY emits `CSI 8 ; rows ; cols t` plus a line-cleared repaint,
+  and `au-core` ignores `CSI t` (the app already resized the grid) and clamps
+  or expands the alternate screen without reflow.
+- Redraw storms and teardown rely on the existing bounded channel for
+  backpressure; probes confirmed `ResizePseudoConsole` and `Session::drop`
+  return promptly with a full output pipe and a reader thread parked on a
+  full channel, so no extra threads or timeouts were added.
+
+**Why:** Closing the pty is the only way ConPTY flushes its trailing output,
+and the receiver must outlive the session for that drain to complete. Keeping
+the ordering explicit in the app (instead of adding sleeps or a timeout) is
+deterministic and preserves the bounded-memory design.
+
+**Alternatives:** draining until EOF before dropping the session (rejected:
+the output pipe never closes until `ClosePseudoConsole` is called); waiting a
+fixed grace period after `try_wait` before dropping the session (rejected:
+racy and adds latency to every shell exit); dropping `session` and `output`
+together as before (rejected: loses final output).
+
+**Consequences:** Shell exit updates the title only after the final output
+has drained; if the reader thread exits early (read error) the app clears the
+output receiver and shows the title once `try_wait` reports exit. Tests added
+in `crates/au-pty/tests/shell_roundtrip.rs` (exit-code table, trailing output
+after close, redraw-storm backpressure, prompt drop under storm, EOF
+notification) and `crates/au-app/tests/conpty_edges.rs` (alternate-screen
+resize end to end through `au-core`). The Windows manual visual pass in
+`docs/DAILY-DRIVER.md` remains for real full-screen apps.
+
+---
+
+## 0016: IME preedit as a renderer overlay and Option-as-Meta via winit
+
+**Date:** 2026-12-25 · **Milestone:** M6
+
+**Context:** The M6 input item covers IME composition for CJK input methods,
+dead keys (notably macOS dead keys, which winit only delivers when IME is
+enabled), and an Option-as-Meta mode for macOS. A terminal must show the
+composition string at the cursor without modifying the grid or sending
+uncommitted text to the PTY, and Option handling on macOS must not break
+normal compose/dead-key input by default.
+
+**Decision:**
+- The window enables IME (`set_ime_allowed(true)`, purpose `Terminal`) and
+  keeps the candidate window anchored at the terminal cursor cell with
+  `set_ime_cursor_area`. The app caches the last notified rectangle so output
+  storms do not spam redundant platform updates.
+- `au-render` owns a presentation-only `Preedit { text, cursor }` overlay.
+  `Renderer::draw` lays it out over the view starting at the live cursor cell
+  using grapheme clusters (`unicode-segmentation`/`unicode-width`, already
+  workspace dependencies used by `au-core`): wide clusters occupy two cells
+  with a wide-tail cell, text wraps at the right edge and clips at the bottom,
+  cells carry a single underline, and the IME cursor byte range is reversed.
+  Rows covered by the old or new overlay are rebuilt even without terminal
+  damage; clearing the overlay rebuilds them from the viewport, restoring the
+  cells beneath. `au-app` hides the normal block cursor while composing.
+- `Ime::Commit` clears the overlay and writes the UTF-8 string through the
+  normal input path (snap to bottom, restart blink, no bracketed-paste
+  markers). Clearing events, focus loss, and entering the OSC 52 `ask` prompt
+  drop the overlay; the prompt suppresses composition and commit.
+- Dead keys use the platform paths: winit's translated key text on Windows
+  and X11, and IME preedit/commit on macOS (enabled by the IME switch above).
+- macOS Option-as-Meta is `general.option_as_meta = "none" | "left" |
+  "right" | "both"` in `au-config` (default `"none"`, preserving Option's
+  compose/dead-key behavior). `au-app` maps it to winit's macOS
+  `OptionAsAlt` setting on window creation and on config reload; winit then
+  rewrites affected key events to the unmodified layout character with Alt
+  set, so the existing `au-input` encoding produces the `ESC` prefix without
+  app-side special cases. Other platforms accept and ignore the setting.
+
+**Why:** Keeping composition out of `au-core` preserves the pure terminal
+state and ensures uncommitted text never reaches the PTY; rebuilding only the
+overlay rows fits the existing damage/row-buffer renderer. Using winit's
+`OptionAsAlt` avoids reimplementing macOS keyboard layout and dead-key
+translation in `au-app`.
+
+**Alternatives:** inserting preedit text into the terminal grid (rejected:
+would corrupt application output and require synthetic erase on cancel);
+showing preedit in the window title (rejected: poor UX, cannot show cursor
+range or wrapping); handling Option-as-Meta by inspecting
+`KeyEvent::key_without_modifiers` (rejected: shifts/control/layout edge cases
+are handled more correctly by winit's event rewriting).
+
+**Consequences:** The renderer now depends on the workspace
+`unicode-segmentation` and `unicode-width` crates (both already used by
+`au-core`; MIT/Apache-compatible). Composition state is cleared on focus loss
+and before OS clipboard prompts. Unit tests cover `option_as_meta` parsing and
+validation in `au-config` and grapheme/wide/wrapping/cursor/clipping layout in
+`au-render`. Real CJK IME and macOS Option/dead-key checks remain manual items
+in `docs/DAILY-DRIVER.md`.
+
+---
+
+## 0017: Focus reporting — synthetic mouse releases before focus-out
+
+**Date:** 2026-12-25 · **Milestone:** M6
+
+**Context:** DECSET 1004 was parsed and `au-input::encode_focus` emitted
+`ESC[I`/`ESC[O`, but focus changes only wrote those bytes. Losing focus while a
+mouse button was held (for example mid-drag) left the application believing the
+button was still down: pointer-up may never arrive, and button-up events can be
+lost when winit stops delivering mouse events while unfocused.
+
+**Decision:**
+- `au-app` centralizes the encoding in `focus_report_bytes`: on focus gain it
+  only appends `ESC[I`. On focus loss, it maps the last pointer position to a
+  live screen cell with `live_screen_cell` (subtracts scrollback offset and
+  rejects rows or columns outside the live screen), then encodes a `Release`
+  for each held left/middle/right button through `au-input::encode_mouse` using
+  the current modifiers, active mouse mode and legacy/SGR encoding, followed
+  by `ESC[O`. Mouse releases are omitted naturally when mouse reporting is off.
+- The focus-out bytes are written with `write_raw_input` (so scrollback view is
+  not snapped). Focus loss also clears held-button state, selection/drag and
+  multi-click tracking, and drops any inline IME preedit via `apply_preedit`.
+- Tests: `au-core` covers 1004 toggling, alt-screen carry and RIS reset;
+  `au-app` covers release-before-focus-out, disabled modes, legacy and SGR
+  encodings, and rejection of scrollback-only rows. The Windows live check verified 1004 focus
+  in/out and release-before-focus-out with a held button; Linux/macOS manual
+  passes remain in `docs/DAILY-DRIVER.md` alongside the other manual mouse
+  checks.

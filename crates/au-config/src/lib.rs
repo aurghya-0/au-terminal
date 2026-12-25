@@ -11,6 +11,7 @@
 //! scrollback = 10000          # lines; 0 disables history (max 1_000_000)
 //! cursor_blink = true
 //! wheel_scroll_lines = 3      # 1..=100
+//! option_as_meta = "none"     # macOS: "none" | "left" | "right" | "both"
 //!
 //! [font]
 //! family = "Cascadia Mono"    # omit for the platform default
@@ -90,6 +91,24 @@ pub struct Config {
     pub theme_path: Option<PathBuf>,
 }
 
+/// How the macOS Option key is interpreted.
+///
+/// `None` keeps the normal macOS behavior (Option composes characters and
+/// dead keys). `Left`, `Right` and `Both` treat the selected Option key(s)
+/// as Alt/Meta, so terminal input receives an `ESC` prefix instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OptionAsMeta {
+    /// Option composes characters and dead keys.
+    #[default]
+    None,
+    /// Left Option acts as Meta.
+    Left,
+    /// Right Option acts as Meta.
+    Right,
+    /// Both Option keys act as Meta.
+    Both,
+}
+
 /// General terminal and session settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneralConfig {
@@ -105,6 +124,8 @@ pub struct GeneralConfig {
     pub cursor_blink: bool,
     /// Lines scrolled per wheel notch.
     pub wheel_scroll_lines: usize,
+    /// macOS Option-as-Meta behavior (ignored on other platforms).
+    pub option_as_meta: OptionAsMeta,
 }
 
 impl Default for GeneralConfig {
@@ -116,6 +137,7 @@ impl Default for GeneralConfig {
             scrollback: DEFAULT_SCROLLBACK,
             cursor_blink: true,
             wheel_scroll_lines: DEFAULT_WHEEL_SCROLL_LINES,
+            option_as_meta: OptionAsMeta::None,
         }
     }
 }
@@ -242,6 +264,7 @@ struct RawGeneral {
     scrollback: usize,
     cursor_blink: bool,
     wheel_scroll_lines: usize,
+    option_as_meta: String,
 }
 
 impl Default for RawGeneral {
@@ -253,6 +276,7 @@ impl Default for RawGeneral {
             scrollback: DEFAULT_SCROLLBACK,
             cursor_blink: true,
             wheel_scroll_lines: DEFAULT_WHEEL_SCROLL_LINES,
+            option_as_meta: "none".to_owned(),
         }
     }
 }
@@ -447,6 +471,19 @@ fn validate_general(raw: RawGeneral, origin: &Origin) -> Result<GeneralConfig, C
             format!("must be between 1 and {MAX_WHEEL_SCROLL_LINES}"),
         ));
     }
+    let option_as_meta = match raw.option_as_meta.trim().to_ascii_lowercase().as_str() {
+        "none" => OptionAsMeta::None,
+        "left" => OptionAsMeta::Left,
+        "right" => OptionAsMeta::Right,
+        "both" => OptionAsMeta::Both,
+        _ => {
+            return Err(ConfigError::invalid(
+                "general.option_as_meta".to_owned(),
+                origin.clone(),
+                "must be one of \"none\", \"left\", \"right\", \"both\"".to_owned(),
+            ));
+        }
+    };
     Ok(GeneralConfig {
         shell,
         shell_args: raw.shell_args,
@@ -454,6 +491,7 @@ fn validate_general(raw: RawGeneral, origin: &Origin) -> Result<GeneralConfig, C
         scrollback: raw.scrollback,
         cursor_blink: raw.cursor_blink,
         wheel_scroll_lines: raw.wheel_scroll_lines,
+        option_as_meta,
     })
 }
 
@@ -548,6 +586,7 @@ mod tests {
         assert_eq!(config.general.scrollback, 10_000);
         assert!(config.general.cursor_blink);
         assert_eq!(config.general.wheel_scroll_lines, 3);
+        assert_eq!(config.general.option_as_meta, OptionAsMeta::None);
         assert_eq!(config.font.family, None);
         assert_eq!(config.font.size, 16.0);
         assert_eq!(config.clipboard.osc52, Osc52Policy::Deny);
@@ -567,6 +606,7 @@ mod tests {
             scrollback = 0
             cursor_blink = false
             wheel_scroll_lines = 5
+            option_as_meta = "both"
 
             [font]
             family = " JetBrains Mono "
@@ -592,6 +632,7 @@ mod tests {
         assert_eq!(config.general.scrollback, 0);
         assert!(!config.general.cursor_blink);
         assert_eq!(config.general.wheel_scroll_lines, 5);
+        assert_eq!(config.general.option_as_meta, OptionAsMeta::Both);
         assert_eq!(config.font.family.as_deref(), Some("JetBrains Mono"));
         assert_eq!(config.font.size, 18.0);
         assert_eq!(config.clipboard.osc52, Osc52Policy::Allow);
@@ -601,6 +642,20 @@ mod tests {
         assert_eq!(config.colors.palette[15], Color::rgb(0xee, 0xee, 0xee));
         // Unspecified colors keep their defaults.
         assert_eq!(config.colors.palette[2], Theme::default().palette[2]);
+    }
+
+    #[test]
+    fn option_as_meta_accepts_each_mode_case_insensitively() {
+        for (text, expected) in [
+            ("none", OptionAsMeta::None),
+            ("Left", OptionAsMeta::Left),
+            ("right", OptionAsMeta::Right),
+            (" both ", OptionAsMeta::Both),
+        ] {
+            let config = Config::parse(&format!("[general]\noption_as_meta = \"{text}\""))
+                .expect("valid option_as_meta");
+            assert_eq!(config.general.option_as_meta, expected);
+        }
     }
 
     #[test]
@@ -677,6 +732,10 @@ mod tests {
             (
                 "[general]\nworking_directory = \"\"",
                 "general.working_directory",
+            ),
+            (
+                "[general]\noption_as_meta = \"sometimes\"",
+                "general.option_as_meta",
             ),
             ("[font]\nsize = 3.9", "font.size"),
             ("[font]\nsize = 128.1", "font.size"),

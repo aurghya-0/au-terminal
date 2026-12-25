@@ -26,6 +26,31 @@ high-level platform strategy.
   terminal, where the shell's output leaks into the test runner's console.
 - A pipe read reports `ERROR_BROKEN_PIPE` instead of EOF when the console host
   exits; `au-pty` maps that to `Ok(0)`.
+- The output pipe does **not** reach EOF just because the child exited: the
+  console host keeps it open until the pseudoconsole is closed. `au-app`
+  therefore drops the session (which calls `ClosePseudoConsole` and flushes
+  pending output) as soon as `try_wait` reports exit, but keeps the output
+  receiver alive and keeps draining until the channel disconnects; the exit
+  title is applied only then. `spawn_reader_notifying` drops its sender before
+  its final notification so that wakeup observes disconnection.
+- Exit codes are the 32-bit Win32 process exit code reinterpreted as signed
+  `i32` (e.g. `exit /b -1` reports `-1`, `exit /b 259` reports `259`); Win32
+  does not truncate exit codes to eight bits the way Unix shells do.
+- Resizing with `ResizePseudoConsole` while the child is on the alternate
+  screen works: the child sees the new dimensions (`Console.WindowWidth` /
+  `WindowHeight` update), ConPTY emits `CSI 8 ; rows ; cols t` followed by a
+  repaint that clears each line with `CSI K`, and after the app leaves the
+  alternate screen the primary screen is intact. `au-core` ignores the
+  `CSI ... t` window request (the app already resized the grid) and clamps /
+  expands the alternate screen without reflow.
+- Redraw storms stay bounded by the reader channel (default capacity 64
+  chunks); the reader thread blocks under backpressure, and
+  `ResizePseudoConsole` plus session teardown do not hang while the output
+  pipe is full or the reader thread is parked on a full channel.
+- Covered by `crates/au-pty/tests/shell_roundtrip.rs` (exit code table,
+  trailing output after close, storm backpressure, prompt drop under storm,
+  EOF notification) and `crates/au-app/tests/conpty_edges.rs` (resize during
+  the alternate screen).
 - **Headless/sandboxed sessions:** the pty integration tests still skip with a
   message if no first output arrives within 20 s, as a safety net for
   environments where ConPTY genuinely cannot start. (An earlier note blamed
@@ -63,8 +88,9 @@ high-level platform strategy.
   parser (M2). `au-core` tracks per-row damage and `au-render` rebuilds only
   damaged rows, so redundant ConPTY redraws mostly cost parser time, not
   glyph shaping.
-- Alt-screen handling by ConPTY has known quirks; test resize during
-  alt-screen explicitly.
+- Alt-screen handling by ConPTY has known quirks (see the resize notes above);
+  the automated test covers size propagation and screen consistency, but the
+  visual pass in `DAILY-DRIVER.md` with real full-screen apps is still manual.
 
 ## Linux
 
@@ -115,7 +141,34 @@ high-level platform strategy.
 - Editing the target of a symlinked config/theme located outside the watched
   directories may not trigger a reload.
 
-## macOS
+ ## macOS
 
 - `forkpty` behaves like Linux; the same EOF mapping applies.
-- Option-as-Meta and IME preedit need explicit config/UX work (M6).
+- With IME enabled, macOS routes dead keys and Option-composed characters
+  through `Ime::Preedit`/`Ime::Commit`; `au-app` shows the preedit inline and
+  sends the committed UTF-8 text to the shell.
+- `general.option_as_meta = "none" | "left" | "right" | "both"` maps to
+  winit's macOS `OptionAsAlt` setting (`none` by default, keeping Option's
+  compose/dead-key behavior). When a selected Option key acts as Meta, winit
+  rewrites its events to the unmodified layout character with Alt set, so
+  `au-input` produces the usual `ESC` prefix. The setting applies live on
+  config reload (macOS only; other platforms ignore it).
+
+## IME and dead keys (all OSes)
+
+- The window enables IME (`set_ime_allowed(true)`, purpose `Terminal`) and
+  anchors the candidate window at the terminal cursor cell via
+  `set_ime_cursor_area`, updated when the cursor moves, the grid resizes or
+  font metrics change.
+- Composition text (`Ime::Preedit`) is rendered by `au-render` as an overlay
+  starting at the live cursor cell: grapheme clusters are laid out like grid
+  cells (wide clusters take two), wrapped at the right edge, clipped at the
+  bottom, underlined, and the IME cursor byte range is reversed. The normal
+  block cursor is hidden while composing.
+- `Ime::Commit` clears the overlay and writes the UTF-8 text to the PTY as
+  typed input (no bracketed-paste markers). Clearing events (`Preedit("")`,
+  `Disabled`) and focus loss drop the overlay and restore the cells beneath.
+  A pending OSC 52 `ask` prompt suppresses composition and commit.
+- On Windows and X11, layout dead keys are composed by winit's regular
+  `KeyboardInput` text path; on macOS they use the IME preedit/commit path
+  above because winit requires IME to be enabled for dead-key composition.

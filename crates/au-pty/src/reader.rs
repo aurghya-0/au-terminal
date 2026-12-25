@@ -25,8 +25,9 @@ pub fn spawn_reader(reader: PtyReader, capacity: usize) -> (Receiver<Vec<u8>>, J
     spawn_reader_notifying(reader, capacity, || {})
 }
 
-/// Like [`spawn_reader`], but calls `notify` after every queued chunk,
-/// e.g. to wake a UI event loop.
+/// Like [`spawn_reader`], but calls `notify` after every queued chunk and
+/// once after the channel closes, e.g. to wake a UI event loop so it can
+/// drain the final output and observe disconnection.
 pub fn spawn_reader_notifying<F>(
     mut reader: PtyReader,
     capacity: usize,
@@ -55,6 +56,10 @@ where
                     }
                 }
             }
+            // Drop the sender before notifying: a wake caused by EOF must
+            // find the channel disconnected, not merely empty.
+            drop(tx);
+            notify();
             tracing::debug!("pty reader thread exiting");
         })
         .expect("failed to spawn pty reader thread");
