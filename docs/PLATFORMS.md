@@ -11,16 +11,26 @@ high-level platform strategy.
   mechanism (no winpty fallback). The pseudoconsole handle must be released
   with `ClosePseudoConsole`, **not** `CloseHandle`.
 - The two pipe ends passed to `CreatePseudoConsole` belong to the
-  pseudoconsole afterwards; our ends must be closed by us, or the pty never
-  reaches EOF.
+  pseudoconsole afterwards; close them only after `CreateProcessW` (as the
+  documented sample does), then close our copies so the pty reaches EOF once
+  the console host exits. Closing them right after `CreatePseudoConsole`
+  leaves the child unable to attach.
+- `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, ...)` takes
+  the **`HPCON` handle value itself** in `lpValue`, not a pointer to it.
+  Passing `&hpc` makes `CreateProcessW` succeed but the child dies during
+  startup with `0xc0000142` ("Application Error" dialog from the hosted app).
+- Set `STARTF_USESTDHANDLES` with all three `hStd*` handles set to
+  `INVALID_HANDLE_VALUE`. Without it the child inherits the parent's stdio
+  handles and writes straight to the hosting app's console or redirected
+  files instead of the pty. This is especially visible in tests run from a
+  terminal, where the shell's output leaks into the test runner's console.
 - A pipe read reports `ERROR_BROKEN_PIPE` instead of EOF when the console host
   exits; `au-pty` maps that to `Ok(0)`.
-- **Sandboxed/headless environments:** in some non-interactive sessions the
-  ConPTY host starts (a `conhost.exe` appears) but never emits any output and
-  the child hangs. This reproduces with a plain ctypes implementation of
-  Microsoft's sample, so it is an environment limitation, not an `au-pty` bug.
-  The pty integration tests detect it (no first output within 20 s) and skip
-  with a message instead of hanging.
+- **Headless/sandboxed sessions:** the pty integration tests still skip with a
+  message if no first output arrives within 20 s, as a safety net for
+  environments where ConPTY genuinely cannot start. (An earlier note blamed
+  such an environment for ConPTY producing no output; that turned out to be
+  the two bugs above.)
 
 ### Process tree cleanup
 

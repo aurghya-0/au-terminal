@@ -8,7 +8,7 @@
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping the last handle to the job
 //! terminates every process the shell started.
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::size_of;
@@ -16,7 +16,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::ptr;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
@@ -29,8 +31,8 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -234,12 +236,10 @@ pub(crate) fn spawn(size: PtySize, command: &ShellCommand) -> io::Result<Spawned
             return Err(win_err(err));
         }
     };
-    // SAFETY: the pseudoconsole owns its ends now; if we kept them open the
-    // pty would never reach EOF.
-    unsafe {
-        let _ = CloseHandle(input_read);
-        let _ = CloseHandle(output_write);
-    }
+    // Keep the pseudoconsole-side pipe ends open until after the child has
+    // been created (as the documented sample does), then close them so the
+    // pty reaches EOF once the console host exits.
+    let _conpty_ends = (OwnedHandle(input_read), OwnedHandle(output_write));
 
     // 3. Attribute list carrying the pseudoconsole into the child.
     let attrs = conpty_attribute_list(&conpty)?;
@@ -250,6 +250,14 @@ pub(crate) fn spawn(size: PtySize, command: &ShellCommand) -> io::Result<Spawned
     let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si.StartupInfo.cb =
         u32::try_from(size_of::<STARTUPINFOEXW>()).expect("STARTUPINFOEXW size fits in a u32");
+    // Force the standard handles to be invalid so that the console subsystem
+    // fills them from the pseudoconsole. Without this, the child inherits the
+    // parent's stdio handles and writes straight to the parent's console (or
+    // redirected files) instead of the pty.
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
     si.lpAttributeList = attrs.list;
 
     let mut cmdline = command_line(command);
@@ -325,12 +333,14 @@ fn conpty_attribute_list(conpty: &Hpcon) -> io::Result<AttributeList> {
         _buf: attr_buf,
     };
     // SAFETY: the list is initialized, and `conpty.0` outlives the call.
+    // `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` takes the `HPCON` handle value
+    // itself in `lpValue`, not a pointer to it.
     unsafe {
         UpdateProcThreadAttribute(
             attrs.list,
             0,
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-            Some(ptr::from_ref(&conpty.0).cast::<c_void>()),
+            Some(ptr::without_provenance(conpty.0.0.cast_unsigned())),
             size_of::<HPCON>(),
             None,
             None,
