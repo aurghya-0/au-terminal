@@ -35,9 +35,33 @@ server/terminal host and pass/fail notes per platform.
       matches expected hues.
 - [ ] Wide CJK and emoji render and align (box-drawing/line-drawing output is
       intact); no clipped descenders/underlines.
+- [ ] Emitting OSC 0/2 updates the window title; shell exit replaces it with
+      an exit status title.
 - [ ] Resize the window: grid reflows, cursor stays visible, wide glyphs are
       not split, prompt remains usable. Move the window between monitors with
       different scaling (100%/125%/150%) and verify font/cell size follows.
+
+### Configuration and hot reload
+- [ ] Create/edit the config file (or edit a theme file referenced by
+      `theme = ...`) while `au` is running: changing `[colors]`, `font.size`,
+      `font.family`, `general.cursor_blink` or `general.wheel_scroll_lines`
+      updates the running window without restarting; changing `theme` to
+      another file re-arms the watch and applies the new file.
+- [ ] Changing `clipboard.osc52` live switches `deny`/`allow`/`ask` behavior;
+      if an `ask` prompt is pending when the policy changes to `allow`/`deny`,
+      it resolves accordingly (and restores the title).
+- [ ] An invalid save (bad TOML, unknown key, invalid color, missing theme
+      file) logs a warning naming the file/field and keeps the previous
+      configuration; fixing the file applies without restart.
+- [ ] Creating a config file/directory that did not exist at launch is picked
+      up; deleting the default config reverts to defaults, deleting an
+      explicit `--config` file keeps the current config until recreated.
+- [ ] CLI overrides (`--shell`, `--working-dir`, `--allow-osc52`) still win
+      after a hot reload.
+- [ ] Live font/theme changes reflow grid and PTY correctly and keep the
+      cursor and pointer state sane.
+- [ ] Editing `general.shell`, `general.working_directory` or `general.scrollback`
+      takes effect on the next launch (current session unchanged).
 
 ### Scrollback view
 - [ ] Generate more than one screen of output (`1..200` loop or `seq 1 200`).
@@ -90,11 +114,17 @@ server/terminal host and pass/fail notes per platform.
 - [ ] Links survive SGR resets, scrolling, and window resize/reflow.
 
 ### OSC 52 clipboard policy
-- [ ] Without `--allow-osc52`, emitting `OSC 52 ; c ; <base64>` does not change
-      the system clipboard, and an `OSC 52 ; c ; ?` query produces no reply.
-- [ ] With `--allow-osc52`, set updates the clipboard; query reply returns the
-      clipboard base64 to the app (verify with a small TTY probe or another
-      terminal).
+- [ ] With the default `deny` policy (no config and no `--allow-osc52`),
+      emitting `OSC 52 ; c ; <base64>` does not change the system clipboard,
+      and an `OSC 52 ; c ; ?` query produces no reply.
+- [ ] With `--allow-osc52` or `clipboard.osc52 = "allow"`, set updates the
+      clipboard; query reply returns the clipboard base64 to the app (verify
+      with a small TTY probe or another terminal).
+- [ ] With `clipboard.osc52 = "ask"`, a request sets the window title to a
+      y/n prompt; `y`/`Enter` applies it (including query replies) and
+      `n`/`Escape` denies it without changing the clipboard. Other keys are
+      ignored while the prompt is open and requests arriving meanwhile are
+      denied.
 - [ ] Empty payload clears the clipboard (when allowed); invalid base64 and
       payloads over 256 KiB are ignored without hanging or growing memory.
 - [ ] Clipboard unavailable/failure (e.g. headless session) logs a warning and
@@ -119,8 +149,13 @@ server/terminal host and pass/fail notes per platform.
       whole child process tree; no orphan shell/child processes remain.
 - [ ] Killing the app while a child is running leaves no leaked processes or
       handles/fds.
-- [ ] `--trace` prints `frame presented` timing lines; `--help`/unknown flags
-      are not wired yet (M5).
+- [ ] `--trace` prints `frame presented` timing lines; `--log-level` filters
+      stderr output (`error`..`trace`).
+- [ ] `--help` prints usage and exits 0; `--version` prints the version;
+      unknown flags/missing values print a message and exit 2.
+- [ ] `--config`, `--shell` and `--working-dir` override the config file /
+      defaults. An invalid config prints a friendly error naming the file and
+      field, then the terminal still starts with defaults.
 
 ## OS-specific notes
 
@@ -152,7 +187,7 @@ server/terminal host and pass/fail notes per platform.
       also work for non-Mac keyboards.
 - [ ] `open` opens OSC 8 links.
 - [ ] AppKit/Cmd+Q/window close behavior quits cleanly; Option-as-Meta is not
-      implemented yet (M5/M6), note any keyboard issues.
+      implemented yet (M6), note any keyboard issues.
 - [ ] Retina scaling and moving between Retina/non-Retina displays re-measure
       fonts and rebuild the grid.
 - [ ] Verify shell uses `$SHELL` (zsh) and job cleanup kills child process

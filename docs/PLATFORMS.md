@@ -45,9 +45,10 @@ high-level platform strategy.
 ### DPI and window scaling
 
 - The window requests per-monitor DPI awareness via `winit` (default manifest
-  behavior). The font size is 16 logical pixels × the window scale factor, so
-  at 150% scaling the renderer asks `au-text` for a 24 physical-pixel font and
-  recomputes the cell metrics from the real font.
+  behavior). The base font size (`font.size`, 16 by default) is multiplied by
+  the window scale factor, so at 150% scaling the renderer asks `au-text` for
+  a 24 physical-pixel default font and recomputes the cell metrics from the
+  real font.
 - `WindowEvent::ScaleFactorChanged` is followed (not always immediately) by
   `Resized`; `au-app` handles both and re-syncs the grid/PTY on each. A
   transient extra PTY resize is harmless (terminal reflow handles it), and
@@ -82,7 +83,7 @@ high-level platform strategy.
   action. If no interactive clipboard is available (headless session, CI) the
   failure is logged with `tracing::warn!` and the action becomes a no-op;
   the app does not crash.
-- OSC 52 writes and queries are denied unless `--allow-osc52` is passed.
+- OSC 52 writes and queries are denied by default; allow them via `clipboard.osc52 = "allow"` (or `"ask"`) in the config, or `--allow-osc52`.
 - OSC 8 links open in the default handler only for `http`, `https` and
   `mailto`: `rundll32 url.dll,FileProtocolHandler` on Windows, `open` on
   macOS, `xdg-open` on Linux. Missing handlers log a warning. There is no
@@ -90,7 +91,28 @@ high-level platform strategy.
 - Manual per-OS verification lives in
   [DAILY-DRIVER.md](DAILY-DRIVER.md).
 
+## Configuration hot reload (all OSes)
+
+- `au-config` watches the directory containing the config file and the
+  resolved theme file's directory with `notify` (`ReadDirectoryChangesW` on
+  Windows, inotify on Linux, FSEvents on macOS). While the config directory
+  does not exist yet, the nearest existing ancestor is watched and the watch
+  is re-armed after every reload so a newly created directory is followed.
+- Watch events are coalesced through a capacity-1 bounded channel into the
+  winit event loop; reloads happen on the UI thread.
+- Theme/font/policy/cursor blink/wheel lines apply live. Invalid or partial
+  saves log a warning and keep the last good config (startup errors fall back
+  to defaults instead); fixing the file applies on the next save. Deleting
+  the default config reverts to defaults; deleting an explicit `--config`
+  file keeps the current config until it is recreated.
+- `general.shell`, `general.working_directory` and `general.scrollback` are
+  read when starting a session/terminal, so changes apply on next launch.
+- WSL2: changes made by Windows applications under `/mnt/c` may not emit
+  inotify events, so hot reload may not fire there; restart `au` after edits.
+- Editing the target of a symlinked config/theme located outside the watched
+  directories may not trigger a reload.
+
 ## macOS
 
 - `forkpty` behaves like Linux; the same EOF mapping applies.
-- Option-as-Meta and IME preedit need explicit config/UX work (M5/M6).
+- Option-as-Meta and IME preedit need explicit config/UX work (M6).

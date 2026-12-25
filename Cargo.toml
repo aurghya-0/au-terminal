@@ -20,6 +20,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 # Internal crates (add entries here as crates start depending on each other)
 au-app = { path = "crates/au-app" }
+au-config = { path = "crates/au-config" }
 au-core = { path = "crates/au-core" }
 au-input = { path = "crates/au-input" }
 au-pty = { path = "crates/au-pty" }
@@ -33,9 +34,12 @@ bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.19"
 crossbeam-channel = "0.5"
 fontdb = { version = "0.23", default-features = false }
+notify = "9"
 nix = { version = "0.32", default-features = false, features = ["process", "signal", "term"] }
 pollster = "1"
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+toml = "0.8"
 tracing = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"

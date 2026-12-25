@@ -219,11 +219,27 @@ Each milestone ends with a demoable/verifiable result and a short entry in `docs
 - **Exit:** daily-driver checklist in `docs/DAILY-DRIVER.md` passes manually on
   each OS (Windows partial pass recorded; Linux/macOS pending).
 
-### M5 — Configuration & polish
-- `au-config`: TOML schema, defaults, per-platform paths, hot reload, theme files.
-- CLI: `--config`, `--shell`, `--working-dir`, `--log-level`, `--version`.
-- `docs/VT-SUPPORT.md` filled in; `docs/PLATFORMS.md` quirks documented.
-- **Exit:** all behavior configurable without rebuilding; config errors are friendly and non-fatal.
+### M5 — Configuration & polish ✅ done
+Three phases:
+- ✅ **Phase 1 — Config crate:** `au-config` TOML schema, defaults, per-OS
+  config paths, theme-file merging, validation with friendly non-fatal errors,
+  unit tests.
+- ✅ **Phase 2 — CLI + app wiring:** real CLI (`--help`, `--version`,
+  `--config`, `--shell`, `--working-dir`, `--log-level`, keeping `--trace` /
+  `--allow-osc52`); config threaded into `au-app`, `au-render`
+  (font family/size, theme colors), `au-core` (scrollback cap), `au-pty`
+  (shell, args, working dir); OSC 52 policy `allow`/`deny`/`ask`; cursor blink
+  and wheel-scroll settings.
+- ✅ **Phase 3 — Hot reload, docs & polish:** `notify` watcher on the config
+  and theme file directories with coalesced bounded signalling into the event
+  loop; theme/font/OSC 52 policy/cursor blink/wheel lines apply live, while
+  shell/working directory/scrollback take effect on next launch; docs and ADRs
+  updated (`README.md`, `docs/VT-SUPPORT.md`, `docs/PLATFORMS.md`,
+  `docs/DAILY-DRIVER.md`, `docs/DECISIONS.md`).
+- **Exit:** every documented configurable behavior can be set in TOML or via
+  the CLI without rebuilding; startup and reload config errors are friendly
+  and non-fatal. Fixed constants (960×640 initial window, 500 ms multi-click
+  window, 530 ms blink phase) remain documented in the README.
 
 ### M6 — Platform hardening + tabs
 - ConPTY edge cases (resize during alt screen, exit codes, redraw storms).

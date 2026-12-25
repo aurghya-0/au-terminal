@@ -49,6 +49,18 @@ pub(crate) fn shortcut(key: &WinitKey, state: ModifiersState) -> Option<Shortcut
     }
 }
 
+/// Answers an OSC 52 confirmation prompt: `Some(true)` allows the request,
+/// `Some(false)` denies it, and `None` means the key is not an answer.
+pub(crate) fn clipboard_prompt_answer(key: &WinitKey) -> Option<bool> {
+    match key {
+        WinitKey::Character(text) if text.eq_ignore_ascii_case("y") => Some(true),
+        WinitKey::Character(text) if text.eq_ignore_ascii_case("n") => Some(false),
+        WinitKey::Named(WinitNamed::Enter) => Some(true),
+        WinitKey::Named(WinitNamed::Escape) => Some(false),
+        _ => None,
+    }
+}
+
 /// Recognizes keys that scroll the scrollback view.
 ///
 /// `PageUp`/`PageDown` scroll by a page; `Shift`+arrows scroll one line and
@@ -151,7 +163,9 @@ mod tests {
     use au_input::NamedKey;
     use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey as WinitNamed};
 
-    use super::{Shortcut, ViewScroll, named_key, scroll_shortcut, shortcut};
+    use super::{
+        Shortcut, ViewScroll, clipboard_prompt_answer, named_key, scroll_shortcut, shortcut,
+    };
 
     #[test]
     fn named_keys_map_including_space_and_function_keys() {
@@ -237,6 +251,34 @@ mod tests {
                 &WinitKey::Named(WinitNamed::PageUp),
                 ModifiersState::CONTROL
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_prompt_accepts_y_n_enter_and_escape() {
+        assert_eq!(
+            clipboard_prompt_answer(&WinitKey::Character("y".into())),
+            Some(true)
+        );
+        assert_eq!(
+            clipboard_prompt_answer(&WinitKey::Character("Y".into())),
+            Some(true)
+        );
+        assert_eq!(
+            clipboard_prompt_answer(&WinitKey::Character("n".into())),
+            Some(false)
+        );
+        assert_eq!(
+            clipboard_prompt_answer(&WinitKey::Named(WinitNamed::Enter)),
+            Some(true)
+        );
+        assert_eq!(
+            clipboard_prompt_answer(&WinitKey::Named(WinitNamed::Escape)),
+            Some(false)
+        );
+        assert_eq!(
+            clipboard_prompt_answer(&WinitKey::Character("a".into())),
             None
         );
     }

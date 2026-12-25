@@ -74,6 +74,8 @@ pub struct FontSystem {
     fonts: CosmicFontSystem,
     swash: SwashCache,
     font_size: f32,
+    /// Explicit font family override; `None` uses the system monospace family.
+    family: Option<String>,
     metrics: Metrics,
     cache: HashMap<GlyphKey, Option<Glyph>>,
 }
@@ -82,24 +84,30 @@ impl FontSystem {
     /// Discovers system fonts and measures the monospace cell at
     /// [`DEFAULT_FONT_SIZE`].
     pub fn new() -> Self {
-        let fonts = CosmicFontSystem::new();
-        Self::with_fonts(fonts, DEFAULT_FONT_SIZE)
+        Self::with_size(DEFAULT_FONT_SIZE)
     }
 
-    /// Discovers system fonts and measures the monospace cell at `size`
-    /// physical pixels.
+    /// Discovers system fonts and measures the cell at `size` physical
+    /// pixels using the system monospace family.
     pub fn with_size(size: f32) -> Self {
-        let fonts = CosmicFontSystem::new();
-        Self::with_fonts(fonts, size)
+        Self::with_family(size, None)
     }
 
-    fn with_fonts(mut fonts: CosmicFontSystem, size: f32) -> Self {
+    /// Discovers system fonts and measures the cell at `size` physical
+    /// pixels using `family`, or the system monospace family when `None`.
+    pub fn with_family(size: f32, family: Option<&str>) -> Self {
+        let fonts = CosmicFontSystem::new();
+        Self::with_fonts(fonts, size, family.map(str::to_owned))
+    }
+
+    fn with_fonts(mut fonts: CosmicFontSystem, size: f32, family: Option<String>) -> Self {
         let font_size = size.max(1.0);
-        let metrics = measure(&mut fonts, font_size);
+        let metrics = measure(&mut fonts, font_size, family.as_deref());
         Self {
             fonts,
             swash: SwashCache::new(),
             font_size,
+            family,
             metrics,
             cache: HashMap::new(),
         }
@@ -116,7 +124,23 @@ impl FontSystem {
             return false;
         }
         self.font_size = font_size;
-        self.metrics = measure(&mut self.fonts, font_size);
+        self.metrics = measure(&mut self.fonts, font_size, self.family.as_deref());
+        self.cache.clear();
+        self.swash = SwashCache::new();
+        true
+    }
+
+    /// Changes the font family override (`None` returns to the system
+    /// monospace family), re-measuring the cell and clearing cached glyphs.
+    ///
+    /// Returns `true` if the family actually changed.
+    pub fn set_family(&mut self, family: Option<&str>) -> bool {
+        let family = family.map(str::to_owned);
+        if family == self.family {
+            return false;
+        }
+        self.family = family;
+        self.metrics = measure(&mut self.fonts, self.font_size, self.family.as_deref());
         self.cache.clear();
         self.swash = SwashCache::new();
         true
@@ -148,18 +172,7 @@ impl FontSystem {
     }
 
     fn rasterize(&mut self, text: &str, style: Style) -> Option<Glyph> {
-        let attrs = Attrs::new()
-            .family(Family::Monospace)
-            .weight(if style.bold {
-                fontdb::Weight::BOLD
-            } else {
-                fontdb::Weight::NORMAL
-            })
-            .style(if style.italic {
-                fontdb::Style::Italic
-            } else {
-                fontdb::Style::Normal
-            });
+        let attrs = text_attrs(self.family.as_deref(), style);
         let mut buffer = Buffer::new(
             &mut self.fonts,
             LineMetrics::new(self.font_size, self.metrics.cell_height),
@@ -214,16 +227,31 @@ fn line_height_for(size: f32) -> f32 {
     (size * LINE_HEIGHT_RATIO).ceil().max(size)
 }
 
-/// Measures the monospace cell metrics for `size` physical pixels.
-fn measure(fonts: &mut CosmicFontSystem, size: f32) -> Metrics {
+/// Builds shaping attributes for `style` and an optional family override.
+fn text_attrs(family: Option<&str>, style: Style) -> Attrs<'_> {
+    let attrs = Attrs::new()
+        .weight(if style.bold {
+            fontdb::Weight::BOLD
+        } else {
+            fontdb::Weight::NORMAL
+        })
+        .style(if style.italic {
+            fontdb::Style::Italic
+        } else {
+            fontdb::Style::Normal
+        });
+    match family {
+        Some(name) => attrs.family(Family::Name(name)),
+        None => attrs.family(Family::Monospace),
+    }
+}
+
+/// Measures the cell metrics for `size` physical pixels.
+fn measure(fonts: &mut CosmicFontSystem, size: f32, family: Option<&str>) -> Metrics {
     let line_height = line_height_for(size);
     let mut buffer = Buffer::new(fonts, LineMetrics::new(size, line_height));
-    buffer.set_text(
-        "M",
-        &Attrs::new().family(Family::Monospace),
-        Shaping::Advanced,
-        None,
-    );
+    let attrs = text_attrs(family, Style::default());
+    buffer.set_text("M", &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(fonts, false);
     let (cell_width, cell_height, baseline) =
         buffer
@@ -268,6 +296,18 @@ mod tests {
         let huge = fonts.metrics();
         assert!(huge.cell_width > small.cell_width);
         assert!(huge.cell_height > small.cell_height);
+        assert!(fonts.glyph("A", Style::default()).is_some());
+    }
+
+    #[test]
+    fn family_override_changes_are_detected_and_still_render() {
+        let mut fonts = FontSystem::new();
+        assert!(!fonts.set_family(None));
+        assert!(fonts.set_family(Some("Au Missing Test Family")));
+        assert!(fonts.metrics().cell_width >= 1.0);
+        assert!(fonts.glyph("A", Style::default()).is_some());
+        assert!(!fonts.set_family(Some("Au Missing Test Family")));
+        assert!(fonts.set_family(None));
         assert!(fonts.glyph("A", Style::default()).is_some());
     }
 

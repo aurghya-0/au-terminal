@@ -63,7 +63,7 @@ behavior; this table is the human-readable index.
 | 1 | Application cursor keys | supported (`au-input` key encoding) |
 | 6 | Origin mode | supported |
 | 7 | Autowrap (DECAWM) | supported |
-| 12 | Cursor blink | supported (530 ms phase, reset on input/output) |
+| 12 | Cursor blink | supported (530 ms phase, reset on input/output; `general.cursor_blink = false` disables blinking) |
 | 25 | Cursor visible | supported |
 | 47, 1047 | Alternate screen | supported |
 | 1049 | Alternate screen + cursor save | supported |
@@ -89,10 +89,10 @@ colon form `4:2` for double underline.
 
 | Code | Meaning | Status |
 |---|---|---|
-| 0, 2 | Window title | supported (stored per terminal) |
+| 0, 2 | Window title | supported (stored per terminal and applied to the window title; temporarily replaced by the OSC 52 `ask` prompt) |
 | 7 | Working directory | supported (stored raw as `file://…`) |
 | 8 | Hyperlinks | supported (per-cell link with URI and optional `id`; hover shows pointer, Ctrl/Cmd+click opens only `http`/`https`/`mailto`) |
-| 52 | Clipboard | supported with policy: denied unless `--allow-osc52`; `c`/`p`/`s` map to the system clipboard, `?` queries answered, empty data clears; payload bounded (256 KiB decoded, 64 pending requests) |
+| 52 | Clipboard | supported with policy (`clipboard.osc52 = deny|allow|ask`, default deny; `--allow-osc52` forces allow); `ask` prompts via the window title (`y`/`Enter` allow, `n`/`Escape` deny); `c`/`p`/`s` map to the system clipboard, `?` queries answered, empty data clears; payload bounded (256 KiB decoded, 64 pending requests) |
 | 10, 11 | Foreground/background color query | unsupported |
 
 ## Printing
@@ -131,7 +131,9 @@ colon form `4:2` for double underline.
 Not yet: primary selection (X11/Wayland middle-click paste), mouse-reporting override modifier for
 local selection while an app has mouse mode enabled, kitty keyboard protocol.
 
-## Looking ahead (M2 remainder)
+## Known gaps
 
 - `DECRQSS`, DCS payloads (currently consumed and ignored).
 - OSC 10/11 color queries.
+- Mouse-reporting override modifier for local selection, primary selection,
+  kitty keyboard protocol (see Interaction).

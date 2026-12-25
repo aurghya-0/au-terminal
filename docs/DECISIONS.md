@@ -469,3 +469,178 @@ dependency list unchanged); launching hyperlinks on plain click (rejected:
 conflicts with focus clicks and drag selection; modifier click is the common
 terminal convention).
 
+
+---
+
+## 0012: Configuration schema, precedence and validation
+
+**Date:** 2026-12-25 · **Milestone:** M5 (phase 1)
+
+**Context:** M5 needs a TOML schema that covers the currently hardcoded
+behavior (shell, scrollback, font, colors, OSC 52 policy), loads from
+per-platform paths, supports theme files, and reports mistakes without
+crashing. Hot reload and wiring into the app come in later phases.
+
+**Decision:**
+- `au-config` exposes validated `Config { general, font, colors, clipboard }`
+  types plus raw serde structs (`deny_unknown_fields`) for parsing. Missing
+  keys take documented defaults; unknown keys, wrong types and invalid values
+  are rejected with field names (e.g. `colors.foreground`), file origin and
+  line/column for TOML syntax errors. `ConfigError` is non-fatal at the app
+  edge.
+- Precedence: built-in defaults < theme file (`theme = "..."`, relative to
+  the config file directory, `~` expanded) < inline `[colors]` overrides.
+  Theme files use the same color keys as `[colors]` without the table header
+  and may be partial.
+- Colors are `#RRGGBB` / `#RRGGBBAA` strings parsed to 8-bit sRGB `Color`
+  values; defaults match the renderer's current palette (converted to
+  per-channel bytes), with a translucent selection color.
+- Validation bounds: `scrollback` ≤ 1,000,000 lines (0 disables history),
+  `wheel_scroll_lines` in 1..=100, `font.size` finite in 4.0..=128.0,
+  non-empty `shell`/`working_directory`/`font.family`. Font size accepts TOML
+  integers and floats.
+- Paths: Windows `%APPDATA%\au`, macOS `~/Library/Application Support/au`,
+  Linux/BSD `$XDG_CONFIG_HOME/au` or `~/.config/au`, each with
+  `config.toml`; `--config` will override in phase 2. A missing default file
+  yields defaults; a missing explicit file is an error.
+- M5 is split into three phases: config crate (this ADR), CLI + app wiring,
+  then hot reload/docs.
+
+**Why:** Separate raw and validated types keep serde errors close to the
+schema while producing friendly field-level errors; deny-unknown-fields
+catches typos instead of silently ignoring them. Keeping phase 1 free of app
+dependencies makes it fully unit-testable and lets phase 2 swap hardcoded
+values one at a time.
+
+**Alternatives:** Deserializing straight into `Config` (rejected: color
+strings and ranges need custom validation with field context); merging a
+theme at runtime in the renderer (rejected: config precedence belongs in one
+tested place); pulling in the `config` crate (rejected: brings unneeded
+layering/format support and a larger dependency tree).
+
+---
+
+## 0013: Wiring configuration through CLI, app, renderer and PTY
+
+**Date:** 2026-12-25 · **Milestone:** M5 (phase 2)
+
+**Context:** Phase 1 produced validated `Config` values; phase 2 has to make
+them take effect without leaking config types across every crate boundary or
+adding unnecessary dependencies.
+
+**Decision:**
+- `crates/au/src/cli.rs` hand-parses arguments (`--help`, `--version`,
+  `--config`, `--shell`, `--working-dir`, `--log-level`, plus `--trace` and
+  `--allow-osc52`), supports `--flag value` and `--flag=value`, and exits with
+  code 2 and a usage hint on bad input. No `clap` dependency for nine flags.
+- Config loading is non-fatal at startup: a read/parse/validation error is
+  printed to stderr with its field path and file, then defaults are used.
+  CLI overrides (shell, working directory, OSC 52 allow) are applied after
+  loading and feed the same `Config` passed to `au-app::Options`.
+- Logging keeps the existing tiny stderr subscriber (no
+  `tracing-subscriber` dependency) extended with level filtering.
+  `--log-level` selects the threshold (default `warn`); `--trace` implies
+  `trace` when no explicit level is given and still controls per-frame timing
+  lines.
+- `au-app` constructs the shell command from config (`ShellCommand` with
+  optional args and a `~`-expanded working directory), creates `Terminal`
+  with `general.scrollback`, and honors `general.cursor_blink` and
+  `general.wheel_scroll_lines`.
+- Crate boundaries stay intact: `au-text` gained
+  `FontSystem::with_family(size, Option<&str>)` / `set_family`; `au-render`
+  owns a sRGB `Palette` + `RendererConfig { font_size, font_family, palette }`
+  and `au-app` converts `au_config::Theme` into that palette. `au-render`
+  does not depend on `au-config`. The renderer uses the configured cursor
+  color for the cursor cell instead of only swapping cell colors.
+- OSC 52 policy: `deny` ignores requests, `allow` applies them, and `ask`
+  queues the bounded request batch and prompts non-blockingly via the window
+  title (`y`/`Enter` allows, `n`/`Escape` denies, other keys are swallowed
+  while the prompt is open). Requests arriving while a prompt is open are
+  denied, so memory stays bounded. Window titles from OSC 0/2 are now synced
+  to the window (previously only stored in the core) and restored after a
+  prompt.
+
+**Why:** Keeping renderer/app boundaries free of config-crate coupling keeps
+each crate independently testable and matches the one-way dependency graph.
+Hand-parsing avoids a large dependency for a small flag set, and falling back
+to defaults on config errors matches the M5 exit criterion that config
+mistakes stay friendly and non-fatal.
+
+**Alternatives:** Adding `clap` (rejected for now: extra dependency and
+compile time for nine flags); adding `tracing-subscriber` (rejected: the
+custom subscriber needs only level filtering and already supports `--trace`
+format; can revisit when file logging/rotation is needed); making config
+errors abort startup (rejected: a typo in a config file should never brick
+the terminal); blocking native dialogs for `ask` (rejected: violates the
+never-block-the-UI-thread rule and adds a dependency).
+
+**Consequences:** `ask` confirmation is keyboard-driven and only visible in
+the window title until a richer in-window prompt exists; phase 3 may replace
+it. Per-frame timing still uses `--trace`, not `--log-level`. Hot reload and
+documentation updates remain phase 3.
+
+---
+
+## 0014: Configuration hot reload via `notify` and live renderer updates
+
+**Date:** 2026-12-25 · **Milestone:** M5 (phase 3)
+
+**Context:** M5 requires editing config/theme files without restarting the
+terminal, while keeping the UI thread non-blocking, memory bounded, and
+invalid saves non-fatal.
+
+**Decision:**
+- `au-config` exposes `watch(config_path, theme_path, on_change)` returning a
+  `ConfigWatcher` that owns a `notify::RecommendedWatcher`. It watches the
+  nearest existing ancestor directory of the config file (and of the resolved
+  theme file), non-recursively. Access/Other events and events for unrelated
+  files are ignored unless the direct parent is missing (we are waiting for
+  the directory to appear).
+- `Config` keeps `theme_path` (the resolved theme file, if `theme` was set) so
+  the app knows both files to watch. Watchers are re-armed after every reload
+  attempt, so a newly created config directory or a changed `theme` path is
+  picked up.
+- `au-app` receives watcher callbacks from notify's background thread through
+  a capacity-1 `crossbeam-channel` (`try_send`); only a successful send wakes
+  the event loop with a new `UserEvent::ConfigChanged`. This coalesces event
+  storms and keeps the queue bounded.
+- On `ConfigChanged`, the UI thread reloads from the explicit `--config` path
+  or the platform default, reapplies CLI `Overrides` (`--shell`,
+  `--working-dir`, `--allow-osc52`), and swaps `Config`. On error it logs a
+  warning and keeps the previous good configuration (startup still falls back
+  to defaults, as ADR 0013).
+- Live application: `au-render` gained `set_palette` and `set_font` (which
+  invalidate all rows and glyph caches; `set_font` re-measures metrics and the
+  app re-syncs grid/PTY size); `general.cursor_blink` and
+  `general.wheel_scroll_lines` are read from `Config` on each use; a pending
+  OSC 52 `ask` prompt is resolved if the policy changes away from `ask`.
+  `general.shell`, `working_directory` and `scrollback` are only read when
+  starting a shell/terminal, so they apply on next launch (documented).
+- Dependency note: `notify` 9.0.1 is licensed **CC0-1.0**, a public-domain
+  dedication compatible with the project's MIT OR Apache-2.0 licensing. It is
+  an explicit exception to the allow-list in `agents.md` §8, justified because
+  `plan.md` §4 selected `notify` for cross-platform hot reload; no GPL/AGPL
+  code is introduced. notify 9 requires Rust 1.91 (workspace MSRV is 1.100).
+
+**Why:** Directory watching plus filename filtering avoids missing atomic
+saves (temp file + rename) common in editors; re-arming on reload handles
+missing/created config directories and theme path changes without maintaining
+complex watch-set diffs. A single-slot channel makes rapid editor writes
+cheap and preserves the bounded-memory rule.
+
+**Alternatives:** Polling `mtime` from a timer thread (rejected: chosen design
+in `plan.md` uses notify, and polling adds latency or I/O on every interval);
+watching files directly with notify (rejected: editors replace files, which
+breaks file-level watches on some backends); falling back to defaults on a
+reload error (rejected: half-written saves would blank a live terminal; keep
+last good config); applying shell/cwd/scrollback live (rejected: shell and
+working directory are spawn-time properties and changing the scrollback cap
+would need history eviction semantics and selection/offset adjustment).
+
+**Consequences:** Config/theme changes apply with small filesystem-event
+latency. Invalid saves are safe but require fixing plus another save/event
+(or touching the file). WSL2 paths under `/mnt/c` may not emit inotify events,
+and editing targets of symlinks outside the watched directories may not
+trigger; both are documented in `docs/PLATFORMS.md`. Tests cover config and
+theme write events, missing-directory creation, unrelated-file filtering and
+override precedence.

@@ -46,7 +46,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 | M2 — Terminal core | Mostly done | Parser, grid, scrollback/reflow, SGR, alt screen, wide chars, combining marks, grapheme clustering; remaining: DECRQSS/DCS details |
 | M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction via full reset, `--trace` frame timings; offscreen partial redraws deferred (full-frame replay measured at ~59 fps full-screen scroll) |
 | M4 — Interaction | Nearly done | `au-input` legacy key encoding, mouse reporting (1000/1002/1003, legacy + SGR), focus and bracketed-paste encoding; scrollback viewport (wheel/keys), selection (drag/double/triple click), copy/paste, OSC 8 hover/Ctrl-click and OSC 52 policy; remaining: manual daily-driver pass on Linux/macOS, kitty keyboard protocol later |
-| M5 — Configuration | Not started | `au-config` and CLI flags are placeholders |
+| M5 — Configuration | Done | Validated `au-config` schema, per-OS paths, theme files, CLI flags (`--config`, `--shell`, `--working-dir`, `--log-level`, `--help`, `--version`) wired through app/renderer/PTY; hot reload of theme/font/OSC 52 policy/cursor blink/wheel lines |
 | M6 — Platform hardening + tabs | Planned | IME, Wayland scaling, ConPTY edge cases, tabs, multiple windows |
 | M7 — Quality & distribution | Planned | `vttest`/`esctest`, fuzzing, benchmarks, release packaging |
 
@@ -78,7 +78,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 
 See [docs/VT-SUPPORT.md](docs/VT-SUPPORT.md) for the full sequence-by-sequence
 support matrix. Not yet implemented: kitty keyboard protocol, OSC 10/11 color
-queries, config/themes, tabs/splits, image protocols.
+queries, tabs/splits, image protocols.
 
 ### Interaction (`au-app` + `au-input`)
 
@@ -96,8 +96,9 @@ queries, config/themes, tabs/splits, image protocols.
   encoder.
 - OSC 8 hyperlinks: hover changes the pointer; `Ctrl`/`Cmd`+click opens
   `http`/`https`/`mailto` URIs through the OS handler (other schemes refused).
-- OSC 52 clipboard: denied by default; `--allow-osc52` permits writes and
-  queries (payload capped at 256 KiB, bounded request queue).
+- OSC 52 clipboard: denied by default; configure `clipboard.osc52 =
+  "allow"` / `"ask"` or pass `--allow-osc52` (payload capped at 256 KiB,
+  bounded request queue).
 
 ### Renderer and text (`au-render`, `au-text`)
 
@@ -186,7 +187,7 @@ terminal semantics; memory is bounded everywhere.
 | `crates/au-render` | `wgpu` renderer: background/decoration/selection quads, glyph atlases, cursor, damage-driven row buffers |
 | `crates/au-text` | System fonts, shaping, metrics, glyph cache and rasterization |
 | `crates/au-input` | Keyboard, mouse, paste and focus encoding (legacy VT now; kitty keyboard protocol later) |
-| `crates/au-config` | TOML configuration, themes, hot reload (placeholder; planned for M5) |
+| `crates/au-config` | TOML configuration schema, defaults, per-OS paths, theme files, validation and `notify`-based file watching |
 | `docs/` | [VT support](docs/VT-SUPPORT.md), [platform notes](docs/PLATFORMS.md), [decision log](docs/DECISIONS.md), [manual checklist](docs/DAILY-DRIVER.md) |
 | `assets/` | Logo mark and wordmark: `icon.svg`, `logo-light.svg`, `logo-dark.svg`, plus PNG exports |
 | `plan.md` | Roadmap, architecture and performance targets (source of truth) |
@@ -214,11 +215,19 @@ cargo build --workspace
 cargo run -p au
 ```
 
-The binary currently opens a 960×640 window, starts the auto-detected shell
-and runs an interactive session. `cargo run -p au -- --trace` prints
-per-frame timing lines to stderr. OSC 52 clipboard access is denied by default;
-pass `--allow-osc52` to allow applications to write to and query the clipboard.
-Other CLI flags and configuration files are not wired up yet.
+The binary opens a 960×640 window, starts the configured or auto-detected
+shell and runs an interactive session. Useful flags:
+
+```sh
+cargo run -p au -- --help                 # all flags and defaults
+cargo run -p au -- --config my-au.toml    # explicit config file
+cargo run -p au -- --shell /bin/zsh       # override the shell
+cargo run -p au -- --working-dir ~/src    # initial working directory
+cargo run -p au -- --log-level debug      # error|warn|info|debug|trace
+cargo run -p au -- --trace                # per-frame timing lines
+cargo run -p au -- --allow-osc52          # allow OSC 52 clipboard access
+cargo run -p au -- --version
+```
 
 ## Testing
 
@@ -267,14 +276,62 @@ Linux), clippy with `-D warnings`, tests and a workspace build on
 
 ## Configuration
 
-Not implemented yet. `au-config` is currently a placeholder and `au` takes no
-CLI flags. The M5 plan covers a TOML schema, per-platform config paths, theme
-files, hot reload, and `--config` / `--shell` / `--working-dir` / `--log-level`.
+TOML config lives at:
 
-Current defaults are fixed in code: 960×640 initial window, 16 logical-pixel
-base font size scaled by the window scale factor, 10,000-line scrollback cap,
-OSC 52 denied unless `--allow-osc52`, 500 ms double/triple-click window,
-3 lines per wheel notch, and auto-detected shell.
+- Windows: `%APPDATA%\au\config.toml`
+- macOS: `~/Library/Application Support/au/config.toml`
+- Linux/BSD: `$XDG_CONFIG_HOME/au/config.toml` or `~/.config/au/config.toml`
+
+`--config <path>` overrides the location. A missing default file is fine
+(built-in defaults are used); syntax or validation errors are printed with
+the file and field name, then defaults are used so the terminal still starts.
+
+```toml
+[general]
+shell = "pwsh.exe"          # omit to auto-detect
+shell_args = ["-NoLogo"]
+working_directory = "~"     # leading ~ is expanded
+scrollback = 10000          # 0 disables scrollback (max 1,000,000)
+cursor_blink = true
+wheel_scroll_lines = 3      # 1..=100
+
+[font]
+family = "Cascadia Mono"    # omit for the system monospace family
+size = 16.0                 # 4.0..=128.0 (integer or float)
+
+[clipboard]
+osc52 = "deny"              # "deny" | "allow" | "ask"
+
+# Optional theme file (relative paths resolve against the config directory;
+# ~ expands to the home directory). Inline [colors] override the theme file.
+theme = "themes/dark.toml"
+
+[colors]
+foreground = "#d9d9d9"
+background = "#171717"
+cursor = "#d9d9d9"
+selection = "#4073d973"     # #RRGGBB or #RRGGBBAA
+red = "#cc3030"
+# any of: black red green yellow blue magenta cyan white
+#         bright_black bright_red bright_green bright_yellow
+#         bright_blue bright_magenta bright_cyan bright_white
+```
+
+Precedence is built-in defaults < theme file < inline `[colors]`; missing keys
+keep defaults and unknown keys are rejected.
+
+**Hot reload:** editing the config file or its theme file applies theme colors,
+font size/family, OSC 52 policy, cursor blinking and wheel-scroll lines to the
+running window without restarting. Invalid or half-written saves log a warning
+and keep the previous good configuration; fixing the file applies on the next
+save. CLI overrides (`--shell`, `--working-dir`, `--allow-osc52`) keep winning
+after a reload. Changing `shell`, `working_directory` or `scrollback` while
+running takes effect on the next launch. Creating a missing config directory or
+file is picked up (the watcher follows the nearest existing ancestor);
+symlinked configs whose target directory is not watched may need a restart.
+
+The 960×640 initial window, 500 ms double/triple-click window and 530 ms blink
+phase (blinking itself is toggled by `general.cursor_blink`) remain fixed.
 
 ## Documentation
 

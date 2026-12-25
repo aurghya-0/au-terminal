@@ -9,15 +9,19 @@ mod clipboard;
 mod input;
 mod open;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use au_core::{ClipboardRequest, DEFAULT_SCROLLBACK, MouseMode, Terminal};
+use au_config::{Config, ConfigWatcher, Osc52Policy};
+use au_core::{ClipboardRequest, MouseMode, Terminal};
 use au_input::{KeyModes, MouseAction, MouseButton, MouseEvent};
-use au_pty::{DEFAULT_CAPACITY, PtySize, Session, default_shell, spawn_reader_notifying};
+use au_pty::{
+    DEFAULT_CAPACITY, PtySize, Session, ShellCommand, default_shell, spawn_reader_notifying,
+};
 use au_render::Renderer;
 use clipboard::Clipboard;
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender, bounded};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
@@ -31,25 +35,52 @@ const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 /// Maximum delay between two clicks on the same cell for a double/triple click.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Lines scrolled per wheel notch.
-const WHEEL_SCROLL_LINES: usize = 3;
-
 /// Events sent from the pty reader thread into the winit event loop.
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     /// New pty output is queued; drain the channel.
     PtyOutput,
+    /// A watched config or theme file changed; reload configuration.
+    ConfigChanged,
+}
+
+/// Command-line overrides applied on top of the config file, including after
+/// hot reload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Overrides {
+    /// Shell executable override (`--shell`).
+    pub shell: Option<String>,
+    /// Working directory override (`--working-dir`).
+    pub working_directory: Option<PathBuf>,
+    /// Force the OSC 52 policy to `allow` (`--allow-osc52`).
+    pub allow_osc52: bool,
+}
+
+impl Overrides {
+    fn apply(&self, config: &mut Config) {
+        if let Some(shell) = &self.shell {
+            config.general.shell = Some(shell.clone());
+        }
+        if let Some(directory) = &self.working_directory {
+            config.general.working_directory = Some(directory.clone());
+        }
+        if self.allow_osc52 {
+            config.clipboard.osc52 = Osc52Policy::Allow;
+        }
+    }
 }
 
 /// Runtime options passed to [`run`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Emit per-frame timing lines through `tracing` (`--trace`).
     pub trace: bool,
-    /// Allow OSC 52 clipboard writes and queries (`--allow-osc52`).
-    /// Denied by default so terminal output cannot silently read or replace
-    /// the system clipboard.
-    pub allow_osc52: bool,
+    /// Initial configuration loaded from [`Self::config_path`].
+    pub config: Config,
+    /// Explicit config file path; `None` watches the platform default.
+    pub config_path: Option<PathBuf>,
+    /// Command-line overrides reapplied after hot reload.
+    pub overrides: Overrides,
 }
 
 /// Last click used to detect double and triple clicks.
@@ -107,9 +138,23 @@ struct App {
     mouse_pressed: [bool; 3],
     /// Lazy system clipboard handle for copy/paste and allowed OSC 52.
     clipboard: Clipboard,
-    /// Whether OSC 52 requests are applied (false = deny policy).
-    allow_osc52: bool,
-    /// URI of the hyperlink under the pointer, if any.
+    /// Resolved configuration (shell, scrollback, font, colors, clipboard).
+    config: Config,
+    /// Explicit config file path from the command line, if any.
+    config_path: Option<PathBuf>,
+    /// Command-line overrides reapplied on top of reloaded config files.
+    overrides: Overrides,
+    /// Single-slot signal channel fed by the config watcher thread.
+    config_events: Receiver<()>,
+    /// Sender cloned into the config watcher callback.
+    config_tx: Sender<()>,
+    /// Active filesystem watcher for config hot reload, if available.
+    config_watcher: Option<ConfigWatcher>,
+    /// OSC 52 requests waiting for a `y`/`n` answer under the `ask` policy.
+    pending_osc52: Option<Vec<ClipboardRequest>>,
+    /// Title currently applied to the window, to avoid redundant updates.
+    applied_title: String,
+    /// URI of the hyperlink under the pointer, if any,
     hover_link: Option<String>,
     /// True while a left-button drag is extending a selection.
     selecting: bool,
@@ -126,7 +171,15 @@ struct App {
 
 impl App {
     fn new(proxy: EventLoopProxy<UserEvent>, options: Options) -> Self {
-        Self {
+        let Options {
+            trace,
+            mut config,
+            config_path,
+            overrides,
+        } = options;
+        overrides.apply(&mut config);
+        let (config_tx, config_events) = bounded(1);
+        let mut app = Self {
             window: None,
             session: None,
             output: None,
@@ -135,13 +188,20 @@ impl App {
             grid_size: None,
             blink_on: true,
             blink_deadline: Instant::now() + CURSOR_BLINK_INTERVAL,
-            trace: options.trace,
+            trace,
             frames_presented: 0,
             last_present: None,
             pointer: (0.0, 0.0),
             mouse_pressed: [false; 3],
             clipboard: Clipboard::new(),
-            allow_osc52: options.allow_osc52,
+            config,
+            config_path,
+            overrides,
+            config_events,
+            config_tx,
+            config_watcher: None,
+            pending_osc52: None,
+            applied_title: "au".to_owned(),
             hover_link: None,
             selecting: false,
             selection_dragged: false,
@@ -150,12 +210,90 @@ impl App {
             modifiers: ModifiersState::empty(),
             proxy,
             fatal: None,
+        };
+        app.start_config_watcher();
+        app
+    }
+
+    /// Config file path being loaded and watched (the platform default when
+    /// no `--config` override was given).
+    fn config_file_path(&self) -> PathBuf {
+        self.config_path
+            .clone()
+            .unwrap_or_else(au_config::default_config_path)
+    }
+
+    /// (Re)starts filesystem watches for the config file and the current
+    /// theme file.
+    fn start_config_watcher(&mut self) {
+        let config_path = self.config_file_path();
+        let theme_path = self.config.theme_path.clone();
+        let tx = self.config_tx.clone();
+        let proxy = self.proxy.clone();
+        let callback = move || {
+            if tx.try_send(()).is_ok() {
+                let _ = proxy.send_event(UserEvent::ConfigChanged);
+            }
+        };
+        match au_config::watch(&config_path, theme_path.as_deref(), callback) {
+            Ok(watcher) => self.config_watcher = Some(watcher),
+            Err(err) => {
+                self.config_watcher = None;
+                tracing::warn!(%err, "config hot reload unavailable");
+            }
         }
+    }
+
+    /// Reloads configuration after a watched file changed. Theme, font,
+    /// clipboard policy, cursor blink and wheel scrolling apply live; shell,
+    /// working directory and scrollback capacity take effect on next launch.
+    fn reload_config(&mut self) {
+        while self.config_events.try_recv().is_ok() {}
+        let loaded = match &self.config_path {
+            Some(path) => Config::load_file(path),
+            None => au_config::load(None),
+        };
+        let mut new_config = match loaded {
+            Ok(config) => config,
+            Err(err) => {
+                tracing::warn!(%err, "config reload failed; keeping current configuration");
+                // The watch may have been on an ancestor directory waiting
+                // for this path to appear; re-arm against the current state.
+                self.start_config_watcher();
+                return;
+            }
+        };
+        self.overrides.apply(&mut new_config);
+        let previous = std::mem::replace(&mut self.config, new_config);
+
+        if let Some(renderer) = &mut self.renderer {
+            let palette = renderer_config(&self.config).palette;
+            renderer.set_palette(palette);
+            renderer.set_font(self.config.font.size, self.config.font.family.as_deref());
+        }
+        if !self.config.general.cursor_blink {
+            self.blink_on = true;
+        } else if !previous.general.cursor_blink {
+            self.reset_blink();
+        }
+        if self.pending_osc52.is_some() && self.config.clipboard.osc52 != Osc52Policy::Ask {
+            let allow = self.config.clipboard.osc52 == Osc52Policy::Allow;
+            self.resolve_clipboard_prompt(allow);
+        }
+        self.sync_grid_size();
+        self.reset_pointer_state();
+        self.sync_window_title();
+        self.update_hover();
+        // Re-arm watches so a newly created config directory or a changed
+        // theme path is watched at its new location.
+        self.start_config_watcher();
+        tracing::info!("configuration reloaded");
+        self.request_redraw();
     }
 
     /// Starts the shell and its reader thread, sized to `size`.
     fn start_shell(&mut self, size: PtySize) -> Result<(), RunError> {
-        let mut session = Session::spawn(size, &default_shell())?;
+        let mut session = Session::spawn(size, &shell_command(&self.config))?;
         let reader = session.take_reader().expect("fresh session has a reader");
         let proxy = self.proxy.clone();
         let (output, _thread) = spawn_reader_notifying(reader, DEFAULT_CAPACITY, move || {
@@ -189,6 +327,7 @@ impl App {
         }
         if changed {
             self.handle_clipboard_requests();
+            self.sync_window_title();
             self.update_hover();
             self.reset_blink();
             self.request_redraw();
@@ -214,8 +353,7 @@ impl App {
         terminal.clear_responses();
     }
 
-    /// Applies pending OSC 52 requests according to the clipboard policy.
-    /// Denied by default; `--allow-osc52` enables writes and queries.
+    /// Applies pending OSC 52 requests according to the configured policy.
     fn handle_clipboard_requests(&mut self) {
         let requests = {
             let Some(terminal) = &mut self.terminal else {
@@ -228,10 +366,29 @@ impl App {
             terminal.clear_clipboard_requests();
             requests
         };
-        if !self.allow_osc52 {
-            tracing::debug!("denied OSC 52 clipboard request (use --allow-osc52 to allow)");
-            return;
+        match self.config.clipboard.osc52 {
+            Osc52Policy::Deny => {
+                tracing::debug!("denied OSC 52 clipboard request (policy: deny)");
+            }
+            Osc52Policy::Allow => self.apply_clipboard_requests(requests),
+            Osc52Policy::Ask => {
+                if self.pending_osc52.is_some() {
+                    tracing::warn!(
+                        "denied OSC 52 clipboard request while an earlier prompt is open"
+                    );
+                    return;
+                }
+                tracing::info!(
+                    "OSC 52 clipboard request waiting for confirmation (y = allow, n = deny)"
+                );
+                self.pending_osc52 = Some(requests);
+                self.set_window_title(CLIPBOARD_PROMPT_TITLE);
+            }
         }
+    }
+
+    /// Applies one batch of OSC 52 requests (already approved).
+    fn apply_clipboard_requests(&mut self, requests: Vec<ClipboardRequest>) {
         for request in requests {
             match request {
                 ClipboardRequest::Set { data, .. } => {
@@ -249,9 +406,55 @@ impl App {
         self.flush_responses();
     }
 
+    /// Resolves a pending OSC 52 confirmation prompt (`ask` policy).
+    fn resolve_clipboard_prompt(&mut self, allow: bool) {
+        let Some(requests) = self.pending_osc52.take() else {
+            return;
+        };
+        if allow {
+            self.apply_clipboard_requests(requests);
+        } else {
+            tracing::info!("denied OSC 52 clipboard request");
+        }
+        self.sync_window_title();
+    }
+
+    /// Applies `title` to the window unless it is already shown.
+    fn set_window_title(&mut self, title: &str) {
+        if self.applied_title == title {
+            return;
+        }
+        title.clone_into(&mut self.applied_title);
+        if let Some(window) = &self.window {
+            window.set_title(title);
+        }
+    }
+
+    /// Mirrors the terminal's OSC 0/2 title, leaving the clipboard prompt in
+    /// place while one is pending.
+    fn sync_window_title(&mut self) {
+        if self.pending_osc52.is_some() {
+            return;
+        }
+        let title = self
+            .terminal
+            .as_ref()
+            .map(Terminal::title)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("au")
+            .to_owned();
+        self.set_window_title(&title);
+    }
+
     /// Forwards a key press to the shell, or handles terminal shortcuts.
     fn send_key(&mut self, event: &KeyEvent) {
         if event.state != ElementState::Pressed {
+            return;
+        }
+        if self.pending_osc52.is_some() {
+            if let Some(allow) = input::clipboard_prompt_answer(&event.logical_key) {
+                self.resolve_clipboard_prompt(allow);
+            }
             return;
         }
         if let Some(shortcut) = input::shortcut(&event.logical_key, self.modifiers) {
@@ -386,7 +589,10 @@ impl App {
                     return;
                 }
                 let notches = (y.abs().ceil().max(1.0) as usize).max(1);
-                (y > 0.0, notches.saturating_mul(WHEEL_SCROLL_LINES))
+                (
+                    y > 0.0,
+                    notches.saturating_mul(self.config.general.wheel_scroll_lines),
+                )
             }
             MouseScrollDelta::PixelDelta(position) => {
                 let cell_height = self
@@ -619,10 +825,11 @@ impl App {
 
     /// Whether the terminal wants a blinking cursor right now.
     fn cursor_blinking(&self) -> bool {
-        self.terminal.as_ref().is_some_and(|terminal| {
-            let modes = terminal.screen().modes();
-            modes.cursor_visible && modes.cursor_blink
-        })
+        self.config.general.cursor_blink
+            && self.terminal.as_ref().is_some_and(|terminal| {
+                let modes = terminal.screen().modes();
+                modes.cursor_visible && modes.cursor_blink
+            })
     }
 
     /// Logs how long the frame took to submit and how long it has been since
@@ -674,9 +881,7 @@ impl App {
         if let Ok(Some(status)) = session.child().try_wait() {
             self.session = None;
             self.output = None;
-            if let Some(window) = &self.window {
-                window.set_title(&format!("au — shell exited ({status:?})"));
-            }
+            self.set_window_title(&format!("au — shell exited ({status:?})"));
         }
     }
 
@@ -794,10 +999,13 @@ impl App {
 
     fn handle_redraw(&mut self) {
         let started = Instant::now();
+        let config_blink = self.config.general.cursor_blink;
+        let blink_on = self.blink_on;
         let presented =
             if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &mut self.terminal) {
                 let modes = *terminal.screen().modes();
-                let cursor_visible = modes.cursor_visible && (!modes.cursor_blink || self.blink_on);
+                let cursor_visible =
+                    modes.cursor_visible && (!modes.cursor_blink || !config_blink || blink_on);
                 let presented = renderer.draw(terminal, cursor_visible);
                 if presented {
                     terminal.clear_damage();
@@ -837,6 +1045,7 @@ impl ApplicationHandler<UserEvent> for App {
             size.width,
             size.height,
             window.scale_factor(),
+            renderer_config(&self.config),
         ) {
             Ok(renderer) => renderer,
             Err(err) => {
@@ -846,7 +1055,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         let (cols, rows) = renderer.grid_size();
-        self.terminal = Some(Terminal::new(cols, rows, DEFAULT_SCROLLBACK));
+        self.terminal = Some(Terminal::new(cols, rows, self.config.general.scrollback));
         self.renderer = Some(renderer);
         self.grid_size = Some((cols, rows));
         if let Err(err) = self.start_shell(PtySize::new(rows, cols)) {
@@ -856,9 +1065,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         self.window = Some(window);
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
+        self.sync_window_title();
+        self.request_redraw();
     }
 
     fn window_event(
@@ -893,6 +1101,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::PtyOutput => self.drain_output(),
+            UserEvent::ConfigChanged => self.reload_config(),
         }
     }
 
@@ -915,6 +1124,45 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// Window title shown while the `ask` clipboard policy waits for an answer.
+const CLIPBOARD_PROMPT_TITLE: &str = "au — allow clipboard access? (y = allow, n = deny)";
+
+/// Builds the shell command from configuration: explicit shell and args, or
+/// the auto-detected platform shell; an optional working directory is
+/// applied and a leading `~` expanded.
+fn shell_command(config: &Config) -> ShellCommand {
+    let mut command = match &config.general.shell {
+        Some(shell) => {
+            let mut command = ShellCommand::new(shell);
+            command.args.clone_from(&config.general.shell_args);
+            command
+        }
+        None => default_shell(),
+    };
+    if let Some(dir) = &config.general.working_directory {
+        let expanded = au_config::expand_tilde(&dir.to_string_lossy());
+        command = command.cwd(expanded);
+    }
+    command
+}
+
+/// Converts the resolved config into renderer-owned appearance settings.
+fn renderer_config(config: &Config) -> au_render::RendererConfig {
+    let theme = &config.colors;
+    let palette = au_render::Palette {
+        foreground: theme.foreground.to_f32(),
+        background: theme.background.to_f32(),
+        cursor: theme.cursor.to_f32(),
+        selection: theme.selection.to_f32(),
+        palette: std::array::from_fn(|index| theme.palette[index].to_f32()),
+    };
+    au_render::RendererConfig {
+        font_size: config.font.size,
+        font_family: config.font.family.clone(),
+        palette,
+    }
+}
+
 /// Runs the terminal application until the last window closes.
 ///
 /// # Errors
@@ -930,5 +1178,69 @@ pub fn run(options: Options) -> Result<(), RunError> {
     match app.fatal.take() {
         Some(err) => Err(err),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use au_config::{Color, Config};
+
+    use au_config::Osc52Policy;
+
+    use super::{Overrides, default_shell, renderer_config, shell_command};
+
+    #[test]
+    fn shell_command_uses_configured_shell_args_and_directory() {
+        let mut config = Config::default();
+        config.general.shell = Some("myshell".to_owned());
+        config.general.shell_args = vec!["-l".to_owned()];
+        config.general.working_directory = Some(PathBuf::from("/tmp/project"));
+        let command = shell_command(&config);
+        assert_eq!(command.program, PathBuf::from("myshell"));
+        assert_eq!(command.args, ["-l"]);
+        assert_eq!(command.cwd, Some(PathBuf::from("/tmp/project")));
+    }
+
+    #[test]
+    fn shell_command_auto_detects_when_shell_is_unset() {
+        let config = Config::default();
+        let command = shell_command(&config);
+        assert_eq!(command.program, default_shell().program);
+        assert!(command.cwd.is_none());
+    }
+
+    #[test]
+    fn overrides_win_over_config_values() {
+        let mut config = Config::default();
+        config.general.shell = Some("from-file".to_owned());
+        config.clipboard.osc52 = Osc52Policy::Deny;
+        let overrides = Overrides {
+            shell: Some("from-cli".to_owned()),
+            working_directory: Some(PathBuf::from("/tmp/override")),
+            allow_osc52: true,
+        };
+        overrides.apply(&mut config);
+        assert_eq!(config.general.shell.as_deref(), Some("from-cli"));
+        assert_eq!(
+            config.general.working_directory,
+            Some(PathBuf::from("/tmp/override"))
+        );
+        assert_eq!(config.clipboard.osc52, Osc52Policy::Allow);
+    }
+
+    #[test]
+    fn renderer_config_maps_font_and_theme() {
+        let mut config = Config::default();
+        config.font.family = Some("Test Mono".to_owned());
+        config.font.size = 20.0;
+        config.colors.foreground = Color::rgb(1, 2, 3);
+        config.colors.palette[4] = Color::rgb(4, 5, 6);
+        let settings = renderer_config(&config);
+        assert_eq!(settings.font_family.as_deref(), Some("Test Mono"));
+        assert_eq!(settings.font_size, 20.0);
+        assert_eq!(settings.palette.foreground, Color::rgb(1, 2, 3).to_f32());
+        assert_eq!(settings.palette.palette[4], Color::rgb(4, 5, 6).to_f32());
     }
 }

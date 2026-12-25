@@ -69,6 +69,54 @@ const BASIC_COLORS: [[f32; 4]; 16] = [
 /// The 6x6x6 color cube levels.
 const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
+/// Colors used to draw a terminal, all authored in sRGB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    /// Default text color (cells with [`Color::Default`] foreground).
+    pub foreground: [f32; 4],
+    /// Default cell/clear color.
+    pub background: [f32; 4],
+    /// Cursor cell color.
+    pub cursor: [f32; 4],
+    /// Selection overlay, composited over the cell background.
+    pub selection: [f32; 4],
+    /// The 16 ANSI palette entries, indexed 0–15.
+    pub palette: [[f32; 4]; 16],
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            foreground: FOREGROUND,
+            background: BACKGROUND,
+            cursor: FOREGROUND,
+            selection: SELECTION,
+            palette: BASIC_COLORS,
+        }
+    }
+}
+
+/// Appearance settings passed to [`Renderer::new`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RendererConfig {
+    /// Base font size in physical pixels at scale factor 1.0.
+    pub font_size: f32,
+    /// Optional font family override; `None` uses the system monospace family.
+    pub font_family: Option<String>,
+    /// Terminal colors.
+    pub palette: Palette,
+}
+
+impl Default for RendererConfig {
+    fn default() -> Self {
+        Self {
+            font_size: DEFAULT_FONT_SIZE,
+            font_family: None,
+            palette: Palette::default(),
+        }
+    }
+}
+
 /// Errors from renderer setup.
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
@@ -401,6 +449,67 @@ fn visible_cell_count(pixels: u32, cell: f32, limit: u16) -> u16 {
     u16::try_from(fits).unwrap_or(u16::MAX).min(limit)
 }
 
+/// Surface, device and configuration created together for a new renderer.
+struct Gpu {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    format: wgpu::TextureFormat,
+    srgb_target: bool,
+    config: wgpu::SurfaceConfiguration,
+}
+
+/// Creates the surface, requests an adapter/device and configures the
+/// surface for its preferred format.
+fn create_gpu(
+    target: impl Into<wgpu::SurfaceTarget<'static>>,
+    width: u32,
+    height: u32,
+) -> Result<Gpu, RenderError> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let surface = instance.create_surface(target)?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: Some(&surface),
+        ..Default::default()
+    }))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("au"),
+        ..Default::default()
+    }))?;
+
+    let capabilities = surface.get_capabilities(&adapter);
+    let format = preferred_format(&capabilities.formats);
+    let srgb_target = is_srgb_format(format);
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        width: width.max(1),
+        height: height.max(1),
+        present_mode: if capabilities
+            .present_modes
+            .contains(&wgpu::PresentMode::Fifo)
+        {
+            wgpu::PresentMode::Fifo
+        } else {
+            capabilities.present_modes[0]
+        },
+        alpha_mode: capabilities.alpha_modes[0],
+        view_formats: vec![],
+        desired_maximum_frame_latency: 2,
+    };
+    surface.configure(&device, &config);
+    Ok(Gpu {
+        surface,
+        device,
+        queue,
+        format,
+        srgb_target,
+        config,
+    })
+}
+
 /// The GPU renderer.
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -424,6 +533,8 @@ pub struct Renderer {
     cluster_glyphs: [HashMap<String, AtlasGlyph>; 4],
 
     fonts: FontSystem,
+    base_font_size: f32,
+    palette: Palette,
     scale_factor: f64,
     /// Whether the swapchain format is sRGB, so palette colors must be
     /// converted to linear light before reaching the shaders/clear value.
@@ -444,42 +555,16 @@ impl Renderer {
         width: u32,
         height: u32,
         scale_factor: f64,
+        settings: RendererConfig,
     ) -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(target)?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("au"),
-                ..Default::default()
-            }))?;
-
-        let capabilities = surface.get_capabilities(&adapter);
-        let format = preferred_format(&capabilities.formats);
-        let srgb_target = is_srgb_format(format);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        let Gpu {
+            surface,
+            device,
+            queue,
             format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            width: width.max(1),
-            height: height.max(1),
-            present_mode: if capabilities
-                .present_modes
-                .contains(&wgpu::PresentMode::Fifo)
-            {
-                wgpu::PresentMode::Fifo
-            } else {
-                capabilities.present_modes[0]
-            },
-            alpha_mode: capabilities.alpha_modes[0],
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &config);
+            srgb_target,
+            config,
+        } = create_gpu(target, width, height)?;
 
         let background_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("background shader"),
@@ -525,6 +610,11 @@ impl Renderer {
         );
 
         let scale_factor = clamp_scale(scale_factor);
+        let RendererConfig {
+            font_size,
+            font_family,
+            palette,
+        } = settings;
         Ok(Self {
             surface,
             background_pipeline,
@@ -539,7 +629,12 @@ impl Renderer {
             color_atlas,
             simple_glyphs: empty_glyph_cache(),
             cluster_glyphs: empty_glyph_cache(),
-            fonts: FontSystem::with_size(font_size_for(scale_factor)),
+            fonts: FontSystem::with_family(
+                font_size_for(font_size, scale_factor),
+                font_family.as_deref(),
+            ),
+            base_font_size: font_size,
+            palette,
             scale_factor,
             srgb_target,
             backgrounds: Vec::new(),
@@ -565,12 +660,48 @@ impl Renderer {
             return false;
         }
         self.scale_factor = scale_factor;
-        self.fonts.set_size(font_size_for(scale_factor));
+        self.fonts
+            .set_size(font_size_for(self.base_font_size, scale_factor));
         self.evict_glyph_caches();
+        self.invalidate_all_rows();
+        true
+    }
+
+    /// Replaces the color palette. Returns `true` when it changed; the next
+    /// draw rebuilds every row.
+    pub fn set_palette(&mut self, palette: Palette) -> bool {
+        if palette == self.palette {
+            return false;
+        }
+        self.palette = palette;
+        self.invalidate_all_rows();
+        true
+    }
+
+    /// Replaces the base font size and family override. Returns `true` when
+    /// either changed; metrics are re-measured and the next draw rebuilds
+    /// every row. The caller should re-sync the grid/PTY size afterwards.
+    pub fn set_font(&mut self, font_size: f32, font_family: Option<&str>) -> bool {
+        let family_changed = self.fonts.set_family(font_family);
+        let size_changed = self
+            .fonts
+            .set_size(font_size_for(font_size, self.scale_factor));
+        let base_changed = font_size.to_bits() != self.base_font_size.to_bits();
+        self.base_font_size = font_size;
+        if !family_changed && !size_changed && !base_changed {
+            return false;
+        }
+        self.evict_glyph_caches();
+        self.invalidate_all_rows();
+        true
+    }
+
+    /// Drops cached layouts and row instance lists so the next draw rebuilds
+    /// every row.
+    fn invalidate_all_rows(&mut self) {
         self.layout = None;
         self.rows.clear();
         self.last_cursor = None;
-        true
     }
 
     /// Evicts every cached glyph: both atlases go back to empty shelves and
@@ -656,7 +787,7 @@ impl Renderer {
         self.mask_atlas.upload(&self.queue);
         self.color_atlas.upload(&self.queue);
 
-        let background = output_color(BACKGROUND, self.srgb_target);
+        let background = output_color(self.palette.background, self.srgb_target);
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -810,10 +941,12 @@ impl Renderer {
         let baseline = layout.baseline();
         let view_size = [layout.width as f32, layout.height as f32];
         let srgb_target = self.srgb_target;
-        let selection_color = output_color(SELECTION, srgb_target);
+        let palette = self.palette;
+        let selection_color = output_color(palette.selection, srgb_target);
+        let cursor_color = output_color(palette.cursor, srgb_target);
         // Bit patterns, not float equality: palette colors must match exactly
         // to skip a redundant background quad over the clear color.
-        let default_background = output_color(BACKGROUND, srgb_target).map(f32::to_bits);
+        let default_background = output_color(palette.background, srgb_target).map(f32::to_bits);
 
         self.backgrounds.clear();
         self.glyphs.clear();
@@ -823,8 +956,8 @@ impl Renderer {
         for col in 0..layout.cols {
             let cell = view.cell(row, col);
             let (mut fg, mut bg) = (
-                color(cell.fg, FOREGROUND, srgb_target),
-                color(cell.bg, BACKGROUND, srgb_target),
+                color(cell.fg, palette.foreground, &palette.palette, srgb_target),
+                color(cell.bg, palette.background, &palette.palette, srgb_target),
             );
             if cell.attrs.reverse {
                 std::mem::swap(&mut fg, &mut bg);
@@ -837,6 +970,7 @@ impl Renderer {
             let is_cursor = cursor == Some((row, col));
             if is_cursor {
                 std::mem::swap(&mut fg, &mut bg);
+                bg = cursor_color;
             }
 
             if bg.map(f32::to_bits) != default_background || is_cursor {
@@ -995,9 +1129,9 @@ fn clamp_scale(scale_factor: f64) -> f64 {
     }
 }
 
-/// Physical font size for a display scale factor.
-fn font_size_for(scale_factor: f64) -> f32 {
-    let scaled = DEFAULT_FONT_SIZE * scale_factor as f32;
+/// Physical font size for a base size and display scale factor.
+fn font_size_for(base_size: f32, scale_factor: f64) -> f32 {
+    let scaled = base_size * scale_factor as f32;
     scaled.max(1.0)
 }
 
@@ -1299,10 +1433,10 @@ fn build_glyph_pipeline(
 /// Palette entries are authored in sRGB; an sRGB swapchain expects linear
 /// values (the hardware encodes on write), while a non-sRGB target displays
 /// the values directly.
-fn color(value: Color, default: [f32; 4], srgb_target: bool) -> [f32; 4] {
+fn color(value: Color, default: [f32; 4], palette: &[[f32; 4]; 16], srgb_target: bool) -> [f32; 4] {
     let srgb = match value {
         Color::Default => default,
-        Color::Indexed(index) => indexed(index),
+        Color::Indexed(index) => indexed(index, palette),
         Color::Rgb(r, g, b) => [
             f32::from(r) / 255.0,
             f32::from(g) / 255.0,
@@ -1360,8 +1494,8 @@ fn is_srgb_format(format: wgpu::TextureFormat) -> bool {
 }
 
 /// Expands a 256-color palette index.
-fn indexed(index: u8) -> [f32; 4] {
-    if let Some(color) = BASIC_COLORS.get(usize::from(index)) {
+fn indexed(index: u8, palette: &[[f32; 4]; 16]) -> [f32; 4] {
+    if let Some(color) = palette.get(usize::from(index)) {
         return *color;
     }
     let component = |value: u8| f32::from(value) / 255.0;
@@ -1396,25 +1530,45 @@ mod tests {
     use au_text::Metrics;
 
     use super::{
-        ATLAS_SIZE, Attrs, BASIC_COLORS, CellBox, DEFAULT_FONT_SIZE, Layout, Shelf, Underline,
-        clamp_scale, font_size_for, indexed, is_srgb_format, output_color, preferred_format,
-        push_decorations, srgb_to_linear, visible_cell_count,
+        ATLAS_SIZE, Attrs, BASIC_COLORS, CellBox, DEFAULT_FONT_SIZE, Layout, Palette, Shelf,
+        Underline, clamp_scale, font_size_for, indexed, is_srgb_format, output_color,
+        preferred_format, push_decorations, srgb_to_linear, visible_cell_count,
     };
 
     #[test]
     fn palette_expansion() {
-        assert_eq!(indexed(1), BASIC_COLORS[1]);
+        assert_eq!(indexed(1, &BASIC_COLORS), BASIC_COLORS[1]);
         // 232 is the first grayscale step.
-        assert_eq!(indexed(232), [8.0 / 255.0, 8.0 / 255.0, 8.0 / 255.0, 1.0]);
+        assert_eq!(
+            indexed(232, &BASIC_COLORS),
+            [8.0 / 255.0, 8.0 / 255.0, 8.0 / 255.0, 1.0]
+        );
         // 16 starts the 6x6x6 cube at black.
-        assert_eq!(indexed(16), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(indexed(16, &BASIC_COLORS), [0.0, 0.0, 0.0, 1.0]);
+        // A custom theme swaps the 16 base entries but keeps cube/gray math.
+        let mut custom = BASIC_COLORS;
+        custom[1] = [0.5, 0.25, 0.125, 1.0];
+        assert_eq!(indexed(1, &custom), [0.5, 0.25, 0.125, 1.0]);
+        assert_eq!(indexed(232, &custom), indexed(232, &BASIC_COLORS));
+    }
+
+    #[test]
+    fn default_palette_uses_the_documented_constants() {
+        let palette = Palette::default();
+        assert_eq!(palette.foreground, super::FOREGROUND);
+        assert_eq!(palette.background, super::BACKGROUND);
+        assert_eq!(palette.cursor, super::FOREGROUND);
+        assert_eq!(palette.selection, super::SELECTION);
+        assert_eq!(palette.palette, BASIC_COLORS);
     }
 
     #[test]
     fn scale_factor_scales_font_size() {
-        assert_eq!(font_size_for(1.0), DEFAULT_FONT_SIZE);
-        assert!(font_size_for(2.0) > DEFAULT_FONT_SIZE);
-        assert!(font_size_for(1.5) > DEFAULT_FONT_SIZE);
+        assert_eq!(font_size_for(DEFAULT_FONT_SIZE, 1.0), DEFAULT_FONT_SIZE);
+        assert!(font_size_for(DEFAULT_FONT_SIZE, 2.0) > DEFAULT_FONT_SIZE);
+        assert!(font_size_for(DEFAULT_FONT_SIZE, 1.5) > DEFAULT_FONT_SIZE);
+        assert!(font_size_for(24.0, 1.0) > font_size_for(16.0, 1.0));
+        assert_eq!(font_size_for(0.0, 1.0), 1.0);
         assert_eq!(clamp_scale(f64::NAN), 1.0);
         assert_eq!(clamp_scale(0.0), 0.25);
         assert_eq!(clamp_scale(100.0), 8.0);

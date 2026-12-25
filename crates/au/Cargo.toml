@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 au-app.workspace = true
+au-config.workspace = true
 tracing.workspace = true
 
 [lints]
