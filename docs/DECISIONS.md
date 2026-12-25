@@ -175,3 +175,47 @@ supported); aligning glyphs by `baseline - placement.top` alone without calling
 `physical` (rejected: ignores per-glyph hinted vertical offsets and combining
 mark offsets).
 
+---
+
+## 0006: Decorations are quads, color glyphs get a second atlas, cursor blink lives in `au-app`
+
+**Date:** 2026-12-25 · **Milestone:** M3
+
+**Context:** Closing out M3 rendering: SGR strikethrough and underline variants
+were unrendered, emoji dropped their color (only alpha was kept), the cursor
+never blinked despite `DECSET 12`, and the right half of wide characters lost
+its background and decorations.
+
+**Decision:**
+- `au-core` stores an `Underline` enum (`None`/`Single`/`Double`/`Curly`/
+  `Dotted`/`Dashed`) parsed from `SGR 4:x` subparameters; `21` stays bold-off.
+  Fixture dumps print style-specific names (`underline-double`, …).
+- `au-render` draws strikethrough and every underline style from solid quads
+  in the existing background instance list: bars for single/double, runs of
+  short segments for dotted/dashed, and an alternating-height stepped wave
+  for curly (axis-aligned quads cannot make true diagonals). Decoration
+  position uses the font's measured baseline from `au-text`. Wide-character
+  tail cells paint their background and decorations (same pen as the leading
+  cell) but not a glyph.
+- Color glyphs (swash `Content::Color`) keep their RGBA bytes and are packed
+  into a second 2048² `Rgba8Unorm` atlas with its own pipeline/shader
+  (`color_glyph.wgsl`) and per-row instance buffer; straight-alpha output
+  composites with the existing alpha blend. Mask glyphs stay in the R8 atlas,
+  so only emoji pay the 4× memory.
+- Cursor blink is presentation state owned by `au-app`: a 530 ms `WaitUntil`
+  timer in `about_to_wait`, reset to the visible phase on key input or pty
+  output. `Renderer::draw(screen, cursor_visible)` takes the effective cursor
+  visibility and remembers the last presented cursor position, so a blink or
+  visibility toggle rebuilds only the cursor's row(s) even though the grid's
+  damage is clear.
+
+**Why:** Keeps terminal semantics in `au-core` (underline style is cell state),
+keeps color-space/glyph-format decisions in `au-render`, and avoids waking the
+event loop for blink when cursor blinking or visibility is off.
+
+**Alternatives:** modeling underline variants only in the renderer (rejected:
+fixtures could not verify style state); a single RGBA atlas for all glyphs
+(rejected: 4× atlas memory for the common mask glyphs); true diagonal curly
+segments (needs rotated quads or a shader, deferred — the stepped version is
+distinguishable at normal sizes).
+

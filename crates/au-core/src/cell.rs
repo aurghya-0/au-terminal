@@ -23,6 +23,38 @@ impl Color {
     }
 }
 
+/// Underline style set by `SGR 4:x`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Underline {
+    /// No underline.
+    #[default]
+    None,
+    /// A single line (`4` or `4:1`).
+    Single,
+    /// Two lines (`4:2`).
+    Double,
+    /// A wavy line (`4:3`).
+    Curly,
+    /// A dotted line (`4:4`).
+    Dotted,
+    /// A dashed line (`4:5`).
+    Dashed,
+}
+
+impl Underline {
+    /// Human-readable form used by fixture dumps.
+    pub(crate) fn display(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Single => Some("underline"),
+            Self::Double => Some("underline-double"),
+            Self::Curly => Some("underline-curly"),
+            Self::Dotted => Some("underline-dotted"),
+            Self::Dashed => Some("underline-dashed"),
+        }
+    }
+}
+
 /// Boolean character attributes set by SGR.
 // The flags are independent, so a bool per attribute is the clearest model.
 #[allow(clippy::struct_excessive_bools)]
@@ -31,7 +63,7 @@ pub struct Attrs {
     pub bold: bool,
     pub dim: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: Underline,
     pub reverse: bool,
     pub strikethrough: bool,
 }
@@ -49,8 +81,8 @@ impl Attrs {
         if self.italic {
             names.push("italic");
         }
-        if self.underline {
-            names.push("underline");
+        if let Some(name) = self.underline.display() {
+            names.push(name);
         }
         if self.reverse {
             names.push("reverse");

@@ -63,7 +63,7 @@ behavior; this table is the human-readable index.
 | 1 | Application cursor keys | tracked (key encoding: M4) |
 | 6 | Origin mode | supported |
 | 7 | Autowrap (DECAWM) | supported |
-| 12 | Cursor blink | tracked (renderer: M3) |
+| 12 | Cursor blink | supported (530 ms phase, reset on input/output) |
 | 25 | Cursor visible | supported |
 | 47, 1047 | Alternate screen | supported |
 | 1049 | Alternate screen + cursor save | supported |
@@ -74,15 +74,16 @@ behavior; this table is the human-readable index.
 
 ### SGR
 
-Supported: reset (`0`), bold (`1`), dim (`2`), italic (`3`), underline (`4`),
-reverse (`7`), strikethrough (`9`), resets (`21`/`22`/`23`/`24`/`27`/`29`),
-16 colors (`30-37`, `40-47`, `90-97`, `100-107`), defaults (`39`, `49`),
-256-color and truecolor (`38;5;n`, `38;2;r;g;b`, `48;…`, including the colon
-forms).
+Supported: reset (`0`), bold (`1`), dim (`2`), italic (`3`), underline with
+styles (`4`, `4:1` single, `4:2` double, `4:3` curly, `4:4` dotted, `4:5`
+dashed, `4:0` off), reverse (`7`), strikethrough (`9`), resets
+(`21`/`22`/`23`/`24`/`27`/`29`), 16 colors (`30-37`, `40-47`, `90-97`,
+`100-107`), defaults (`39`, `49`), 256-color and truecolor (`38;5;n`,
+`38;2;r;g;b`, `48;…`, including the colon forms).
 
-Not yet: double underline (`21` is treated as bold-off like xterm), curly
-underline (`4:3`), blink (`5`), hidden (`8`), overline (`53`), underline color
-(`58`).
+Not yet: blink (`5`), hidden (`8`), overline (`53`), underline color (`58`).
+`21` is treated as bold-off like xterm rather than double underline; use the
+colon form `4:2` for double underline.
 
 ## OSC
 
@@ -101,7 +102,7 @@ underline (`4:3`), blink (`5`), hidden (`8`), overline (`53`), underline color
 | ASCII | supported |
 | Wide characters (CJK) | supported (wide cells are kept as intact pairs) |
 | Combining marks | supported (attached to the preceding cell) |
-| Emoji / multi-codepoint grapheme clusters | partial (rendered as the base char plus appended marks) |
+| Emoji / multi-codepoint grapheme clusters | partial (base char plus appended marks; color emoji render via an RGBA atlas) |
 | DEC Special Graphics (line drawing) | supported |
 | Background color erase (BCE) | supported for erase/insert/scroll |
 

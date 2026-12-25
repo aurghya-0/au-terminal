@@ -3,7 +3,7 @@
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
-use crate::cell::{Cell, Color, Pen};
+use crate::cell::{Cell, Color, Pen, Underline};
 use crate::row::Row;
 use crate::screen::{MouseMode, Screen};
 use crate::scrollback::Scrollback;
@@ -290,7 +290,7 @@ impl Terminal {
                 1 => pen.attrs.bold = true,
                 2 => pen.attrs.dim = true,
                 3 => pen.attrs.italic = true,
-                4 => pen.attrs.underline = true,
+                4 => pen.attrs.underline = underline_style(group),
                 7 => pen.attrs.reverse = true,
                 9 => pen.attrs.strikethrough = true,
                 21 | 22 => {
@@ -298,7 +298,7 @@ impl Terminal {
                     pen.attrs.dim = false;
                 }
                 23 => pen.attrs.italic = false,
-                24 => pen.attrs.underline = false,
+                24 => pen.attrs.underline = Underline::None,
                 27 => pen.attrs.reverse = false,
                 29 => pen.attrs.strikethrough = false,
                 30..=37 => pen.fg = Color::Indexed(u8::try_from(code - 30).unwrap_or(0)),
@@ -376,6 +376,21 @@ impl Terminal {
         } else if modes.mouse == mode {
             modes.mouse = MouseMode::Off;
         }
+    }
+}
+
+/// Decodes the underline style from an `SGR 4` parameter group.
+///
+/// Both `4` (plain) and the colon form `4:1`..`4:5` are accepted; `4:0`
+/// turns underlining off.
+fn underline_style(group: &[u16]) -> Underline {
+    match group.get(1).copied().unwrap_or(1) {
+        0 => Underline::None,
+        2 => Underline::Double,
+        3 => Underline::Curly,
+        4 => Underline::Dotted,
+        5 => Underline::Dashed,
+        _ => Underline::Single,
     }
 }
 
@@ -750,9 +765,31 @@ mod tests {
         let cell = terminal.screen().cell(0, 0);
         assert_eq!(cell.ch, 'X');
         assert!(cell.attrs.bold);
-        assert!(cell.attrs.underline);
+        assert_eq!(cell.attrs.underline, crate::Underline::Single);
         assert_eq!(cell.fg, crate::Color::Indexed(1));
         assert_eq!(cell.bg, crate::Color::Indexed(6));
+    }
+
+    #[test]
+    fn sgr_underline_styles() {
+        use crate::Underline;
+        let mut terminal = Terminal::new(20, 2, 0);
+        terminal.advance(b"\x1b[4:2mA\x1b[4:3mB\x1b[4:4mC\x1b[4:5mD\x1b[4:0mE\x1b[4mF\x1b[24mG");
+        let styles: Vec<Underline> = (0..7)
+            .map(|col| terminal.screen().cell(0, col).attrs.underline)
+            .collect();
+        assert_eq!(
+            styles,
+            vec![
+                Underline::Double,
+                Underline::Curly,
+                Underline::Dotted,
+                Underline::Dashed,
+                Underline::None,
+                Underline::Single,
+                Underline::None,
+            ]
+        );
     }
 
     #[test]

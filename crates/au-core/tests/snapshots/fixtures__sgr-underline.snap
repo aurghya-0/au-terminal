@@ -1,0 +1,43 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+single double curly dotted dashed strike
+
+cursor: 0;40
+0,0: fg=default bg=default underline
+0,1: fg=default bg=default underline
+0,2: fg=default bg=default underline
+0,3: fg=default bg=default underline
+0,4: fg=default bg=default underline
+0,5: fg=default bg=default underline
+0,7: fg=default bg=default underline-double
+0,8: fg=default bg=default underline-double
+0,9: fg=default bg=default underline-double
+0,10: fg=default bg=default underline-double
+0,11: fg=default bg=default underline-double
+0,12: fg=default bg=default underline-double
+0,14: fg=default bg=default underline-curly
+0,15: fg=default bg=default underline-curly
+0,16: fg=default bg=default underline-curly
+0,17: fg=default bg=default underline-curly
+0,18: fg=default bg=default underline-curly
+0,20: fg=default bg=default underline-dotted
+0,21: fg=default bg=default underline-dotted
+0,22: fg=default bg=default underline-dotted
+0,23: fg=default bg=default underline-dotted
+0,24: fg=default bg=default underline-dotted
+0,25: fg=default bg=default underline-dotted
+0,27: fg=default bg=default underline-dashed
+0,28: fg=default bg=default underline-dashed
+0,29: fg=default bg=default underline-dashed
+0,30: fg=default bg=default underline-dashed
+0,31: fg=default bg=default underline-dashed
+0,32: fg=default bg=default underline-dashed
+0,34: fg=default bg=default strike
+0,35: fg=default bg=default strike
+0,36: fg=default bg=default strike
+0,37: fg=default bg=default strike
+0,38: fg=default bg=default strike
+0,39: fg=default bg=default strike
+scrollback: 0

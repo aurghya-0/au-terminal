@@ -54,7 +54,12 @@ pub struct Glyph {
     pub left: i32,
     /// Vertical offset of the bitmap from the cell's top edge.
     pub top: i32,
-    /// Row-major alpha coverage, `width * height` bytes.
+    /// Whether the bitmap is an RGBA color glyph (emoji) rather than an
+    /// 8-bit alpha mask.
+    pub is_color: bool,
+    /// Row-major pixels. For an alpha mask this is `width * height` coverage
+    /// bytes; for a color glyph it is `width * height * 4` straight-alpha
+    /// RGBA bytes.
     pub data: Vec<u8>,
 }
 
@@ -179,19 +184,12 @@ impl FontSystem {
             return None;
         }
         let pixels = (width * height) as usize;
-        let data = if image.data.len() == pixels {
-            image.data.clone()
+        let (data, is_color) = if image.data.len() == pixels {
+            (image.data.clone(), false)
         } else if image.data.len() == pixels * 4 {
-            // Color glyph (emoji): keep the alpha channel until the atlas
-            // can store color.
-            image
-                .data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|pixel| pixel[3])
-                .collect()
+            (image.data.clone(), true)
         } else {
+            // Unsupported content (e.g. a subpixel mask with 3 bytes/pixel).
             return None;
         };
         Some(Glyph {
@@ -199,6 +197,7 @@ impl FontSystem {
             height,
             left: physical.x + image.placement.left,
             top: physical.y - image.placement.top,
+            is_color,
             data,
         })
     }
@@ -277,8 +276,32 @@ mod tests {
         let mut fonts = FontSystem::new();
         let glyph = fonts.glyph("A", Style::default()).expect("A rasterizes");
         assert!(glyph.width > 0 && glyph.height > 0);
+        assert!(!glyph.is_color);
         assert_eq!(glyph.data.len(), (glyph.width * glyph.height) as usize);
         assert!(glyph.data.iter().any(|&pixel| pixel > 0), "A has ink");
+    }
+
+    #[test]
+    fn glyph_storage_matches_its_kind() {
+        let mut fonts = FontSystem::new();
+        // A color emoji (when the system has a color emoji font) keeps RGBA
+        // bytes; monochrome fallbacks keep one coverage byte per pixel.
+        if let Some(glyph) = fonts.glyph("\u{1f680}", Style::default()) {
+            let pixels = (glyph.width * glyph.height) as usize;
+            let expected = if glyph.is_color { pixels * 4 } else { pixels };
+            assert_eq!(glyph.data.len(), expected);
+            if glyph.is_color {
+                assert!(
+                    glyph
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| pixel[..3] != [0, 0, 0]),
+                    "a color glyph has chroma"
+                );
+            }
+        }
     }
 
     #[test]

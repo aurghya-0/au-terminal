@@ -12,7 +12,7 @@ mod screen;
 mod scrollback;
 mod terminal;
 
-pub use cell::{Attrs, Cell, Color, Pen};
+pub use cell::{Attrs, Cell, Color, Pen, Underline};
 pub use row::Row;
 pub use screen::{Cursor, Damage, Modes, MouseMode, Screen};
 pub use scrollback::Scrollback;

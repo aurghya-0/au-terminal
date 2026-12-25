@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 
-use au_core::{Cell, Color, Screen};
+use au_core::{Attrs, Cell, Color, Screen, Underline};
 use au_text::{DEFAULT_FONT_SIZE, FontSystem, Metrics, Style};
 use bytemuck::{Pod, Zeroable};
 
@@ -107,12 +107,16 @@ struct RowInstances {
     glyph_buffer: wgpu::Buffer,
     glyph_capacity: u64,
     glyph_count: u32,
+    color_buffer: wgpu::Buffer,
+    color_capacity: u64,
+    color_count: u32,
 }
 
 impl RowInstances {
     fn new(device: &wgpu::Device, cols: u16) -> Self {
-        // At most one background and one underline/cursor quad per cell, and
-        // at most one glyph per cell.
+        // At most one background per cell (plus decoration segments, which
+        // grow the buffer on demand), and at most one glyph per cell in
+        // either the mask or the color glyph list.
         let background_capacity =
             (u64::from(cols) * 2).max(1) * size_of::<BackgroundInstance>() as u64;
         let glyph_capacity = u64::from(cols).max(1) * size_of::<GlyphInstance>() as u64;
@@ -123,6 +127,9 @@ impl RowInstances {
             glyph_buffer: create_instance_buffer(device, "glyphs", glyph_capacity),
             glyph_capacity,
             glyph_count: 0,
+            color_buffer: create_instance_buffer(device, "color glyphs", glyph_capacity),
+            color_capacity: glyph_capacity,
+            color_count: 0,
         }
     }
 }
@@ -158,7 +165,7 @@ fn upload_instances<T: Pod>(
     queue.write_buffer(buffer, 0, bytes);
 }
 
-/// A glyph placed in the atlas.
+/// A glyph placed in an atlas.
 #[derive(Clone, Copy, Debug)]
 struct AtlasGlyph {
     uv_pos: [f32; 2],
@@ -166,6 +173,8 @@ struct AtlasGlyph {
     size: [f32; 2],
     left: i32,
     top: i32,
+    /// Whether the glyph lives in the RGBA color atlas (emoji).
+    color: bool,
 }
 
 /// Simple shelf allocator for the atlas.
@@ -201,6 +210,137 @@ struct Upload {
     data: Vec<u8>,
 }
 
+/// One glyph atlas: the mask (R8) or color (RGBA8) texture plus its shelf
+/// allocator and pending uploads.
+struct Atlas {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    shelf: Shelf,
+    uploads: Vec<Upload>,
+    full_logged: bool,
+    /// Bytes per pixel stored in the texture (1 for R8, 4 for RGBA8).
+    channels: u32,
+}
+
+impl Atlas {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        label: &str,
+        format: wgpu::TextureFormat,
+        channels: u32,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: ATLAS_SIZE,
+                height: ATLAS_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("glyph sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            texture,
+            bind_group,
+            shelf: Shelf {
+                x: 0,
+                y: 0,
+                height: 0,
+            },
+            uploads: Vec::new(),
+            full_logged: false,
+            channels,
+        }
+    }
+
+    /// Resets the allocator and caches; old texels become unreachable.
+    fn reset(&mut self) {
+        self.shelf = Shelf {
+            x: 0,
+            y: 0,
+            height: 0,
+        };
+        self.uploads.clear();
+        self.full_logged = false;
+    }
+
+    /// Allocates space for a glyph and queues its bitmap for upload.
+    fn allocate(&mut self, width: u32, height: u32, data: Vec<u8>) -> Option<(u32, u32)> {
+        if self.full_logged {
+            return None;
+        }
+        let Some(position) = self.shelf.allocate(width, height) else {
+            tracing::warn!("glyph atlas is full; further glyphs will not render");
+            self.full_logged = true;
+            return None;
+        };
+        self.uploads.push(Upload {
+            x: position.0,
+            y: position.1,
+            width,
+            height,
+            data,
+        });
+        Some(position)
+    }
+
+    /// Copies pending glyph bitmaps into the atlas texture.
+    fn upload(&mut self, queue: &wgpu::Queue) {
+        for upload in self.uploads.drain(..) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: upload.x,
+                        y: upload.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &upload.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(upload.width * self.channels),
+                    rows_per_image: Some(upload.height),
+                },
+                wgpu::Extent3d {
+                    width: upload.width,
+                    height: upload.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+}
+
 /// The layout the cached row buffers were built for.
 ///
 /// A change in any field invalidates every row, so the next frame rebuilds
@@ -213,6 +353,7 @@ struct Layout {
     rows: u16,
     cell_width_bits: u32,
     cell_height_bits: u32,
+    baseline_bits: u32,
 }
 
 impl Layout {
@@ -228,6 +369,7 @@ impl Layout {
             rows,
             cell_width_bits: cell_width.to_bits(),
             cell_height_bits: cell_height.to_bits(),
+            baseline_bits: metrics.baseline.to_bits(),
         }
     }
 
@@ -237,6 +379,10 @@ impl Layout {
 
     fn cell_height(self) -> f32 {
         f32::from_bits(self.cell_height_bits)
+    }
+
+    fn baseline(self) -> f32 {
+        f32::from_bits(self.baseline_bits)
     }
 }
 
@@ -255,16 +401,18 @@ pub struct Renderer {
 
     background_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
+    color_glyph_pipeline: wgpu::RenderPipeline,
     rows: Vec<RowInstances>,
     layout: Option<Layout>,
+    /// The effective cursor drawn in the last presented frame, if visible.
+    /// Used to rebuild the cursor's row(s) when blink or visibility changes
+    /// without the grid itself being damaged.
+    last_cursor: Option<(u16, u16)>,
 
-    atlas_texture: wgpu::Texture,
-    atlas_bind_group: wgpu::BindGroup,
-    shelf: Shelf,
-    uploads: Vec<Upload>,
+    mask_atlas: Atlas,
+    color_atlas: Atlas,
     simple_glyphs: [HashMap<char, AtlasGlyph>; 4],
     cluster_glyphs: [HashMap<String, AtlasGlyph>; 4],
-    atlas_full_logged: bool,
 
     fonts: FontSystem,
     scale_factor: f64,
@@ -273,6 +421,7 @@ pub struct Renderer {
     srgb_target: bool,
     backgrounds: Vec<BackgroundInstance>,
     glyphs: Vec<GlyphInstance>,
+    color_glyphs: Vec<GlyphInstance>,
 }
 
 impl Renderer {
@@ -331,35 +480,62 @@ impl Renderer {
             label: Some("glyph shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("glyph.wgsl").into()),
         });
+        let color_glyph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("color glyph shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("color_glyph.wgsl").into()),
+        });
         let background_pipeline = build_background_pipeline(&device, &background_shader, format);
-        let (atlas_texture, atlas_layout, atlas_bind_group) = create_atlas(&device);
-        let glyph_pipeline = build_glyph_pipeline(&device, &glyph_shader, format, &atlas_layout);
+        let atlas_layout = create_atlas_layout(&device);
+        let mask_atlas = Atlas::new(
+            &device,
+            &atlas_layout,
+            "mask glyph atlas",
+            wgpu::TextureFormat::R8Unorm,
+            1,
+        );
+        let color_atlas = Atlas::new(
+            &device,
+            &atlas_layout,
+            "color glyph atlas",
+            wgpu::TextureFormat::Rgba8Unorm,
+            4,
+        );
+        let glyph_pipeline = build_glyph_pipeline(
+            &device,
+            &glyph_shader,
+            format,
+            &atlas_layout,
+            "glyph pipeline",
+        );
+        let color_glyph_pipeline = build_glyph_pipeline(
+            &device,
+            &color_glyph_shader,
+            format,
+            &atlas_layout,
+            "color glyph pipeline",
+        );
 
         let scale_factor = clamp_scale(scale_factor);
         Ok(Self {
             surface,
             background_pipeline,
             glyph_pipeline,
+            color_glyph_pipeline,
             rows: Vec::new(),
             device,
             queue,
             config,
-            atlas_texture,
-            atlas_bind_group,
-            shelf: Shelf {
-                x: 0,
-                y: 0,
-                height: 0,
-            },
-            uploads: Vec::new(),
+            last_cursor: None,
+            mask_atlas,
+            color_atlas,
             simple_glyphs: empty_glyph_cache(),
             cluster_glyphs: empty_glyph_cache(),
-            atlas_full_logged: false,
             fonts: FontSystem::with_size(font_size_for(scale_factor)),
             scale_factor,
             srgb_target,
             backgrounds: Vec::new(),
             glyphs: Vec::new(),
+            color_glyphs: Vec::new(),
             layout: None,
         })
     }
@@ -381,17 +557,13 @@ impl Renderer {
         }
         self.scale_factor = scale_factor;
         self.fonts.set_size(font_size_for(scale_factor));
-        self.shelf = Shelf {
-            x: 0,
-            y: 0,
-            height: 0,
-        };
-        self.uploads.clear();
+        self.mask_atlas.reset();
+        self.color_atlas.reset();
         self.simple_glyphs = empty_glyph_cache();
         self.cluster_glyphs = empty_glyph_cache();
-        self.atlas_full_logged = false;
         self.layout = None;
         self.rows.clear();
+        self.last_cursor = None;
         true
     }
 
@@ -433,11 +605,13 @@ impl Renderer {
 
     /// Draws `screen` and presents one frame.
     ///
-    /// Only rows reported by [`au_core::Screen::damage`] (or every row when
-    /// the layout or the screen's full-damage flag demands it) are rebuilt.
-    /// Returns `true` if a frame was presented; the caller can then clear
-    /// the screen's damage.
-    pub fn draw(&mut self, screen: &Screen) -> bool {
+    /// `cursor_visible` is the effective cursor visibility for this frame
+    /// (the screen's cursor mode combined with the blink phase). Only rows
+    /// reported by [`au_core::Screen::damage`], plus the rows the cursor
+    /// moved between or toggled on, are rebuilt; a layout change or full
+    /// damage rebuilds every row. Returns `true` if a frame was presented;
+    /// the caller can then clear the screen's damage.
+    pub fn draw(&mut self, screen: &Screen, cursor_visible: bool) -> bool {
         let Some(frame) = self.acquire_frame() else {
             return false;
         };
@@ -456,18 +630,30 @@ impl Renderer {
             self.layout = Some(layout);
         }
 
-        if layout_changed || screen.damage().is_full() {
+        let cursor = cursor_visible.then(|| (screen.cursor().row, screen.cursor().col));
+        let damage = screen.damage();
+        if layout_changed || damage.is_full() {
             for row in 0..layout.rows {
-                self.rebuild_row(screen, row);
+                self.rebuild_row(screen, cursor, row);
             }
         } else {
-            for row in screen.damage().changed_rows() {
+            for row in damage.changed_rows() {
                 if row < layout.rows {
-                    self.rebuild_row(screen, row);
+                    self.rebuild_row(screen, cursor, row);
+                }
+            }
+            // A blink or visibility toggle changes the cursor without touching
+            // the grid, so rebuild the rows the cursor left or arrived on.
+            if cursor != self.last_cursor {
+                for (row, _) in self.last_cursor.into_iter().chain(cursor) {
+                    if row < layout.rows && !damage.includes(row) {
+                        self.rebuild_row(screen, cursor, row);
+                    }
                 }
             }
         }
-        self.upload_atlas();
+        self.mask_atlas.upload(&self.queue);
+        self.color_atlas.upload(&self.queue);
 
         let background = output_color(BACKGROUND, self.srgb_target);
         let view = frame
@@ -509,7 +695,7 @@ impl Renderer {
                 pass.draw(0..6, 0..row.background_count);
             }
             pass.set_pipeline(&self.glyph_pipeline);
-            pass.set_bind_group(0, &self.atlas_bind_group, &[]);
+            pass.set_bind_group(0, &self.mask_atlas.bind_group, &[]);
             for row in &self.rows {
                 if row.glyph_count == 0 {
                     continue;
@@ -517,9 +703,19 @@ impl Renderer {
                 pass.set_vertex_buffer(0, row.glyph_buffer.slice(..));
                 pass.draw(0..6, 0..row.glyph_count);
             }
+            pass.set_pipeline(&self.color_glyph_pipeline);
+            pass.set_bind_group(0, &self.color_atlas.bind_group, &[]);
+            for row in &self.rows {
+                if row.color_count == 0 {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, row.color_buffer.slice(..));
+                pass.draw(0..6, 0..row.color_count);
+            }
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
+        self.last_cursor = cursor;
         true
     }
 
@@ -547,16 +743,17 @@ impl Renderer {
     }
 
     /// Rebuilds the instance lists of one row and uploads them.
-    fn rebuild_row(&mut self, screen: &Screen, row: u16) {
+    ///
+    /// `cursor` is the effective cursor position for this frame (`None` when
+    /// hidden, e.g. during the off phase of a blink).
+    fn rebuild_row(&mut self, screen: &Screen, cursor: Option<(u16, u16)>, row: u16) {
         let Some(layout) = self.layout else {
             return;
         };
         let cell_width = layout.cell_width();
         let cell_height = layout.cell_height();
+        let baseline = layout.baseline();
         let view = [layout.width as f32, layout.height as f32];
-        let [view_width, view_height] = view;
-        let cursor = screen.cursor();
-        let cursor_visible = screen.modes().cursor_visible;
         let srgb_target = self.srgb_target;
         // Bit patterns, not float equality: palette colors must match exactly
         // to skip a redundant background quad over the clear color.
@@ -564,12 +761,10 @@ impl Renderer {
 
         self.backgrounds.clear();
         self.glyphs.clear();
+        self.color_glyphs.clear();
 
         for col in 0..layout.cols {
             let cell = screen.cell(row, col);
-            if cell.wide_tail {
-                continue;
-            }
             let (mut fg, mut bg) = (
                 color(cell.fg, FOREGROUND, srgb_target),
                 color(cell.bg, BACKGROUND, srgb_target),
@@ -582,7 +777,7 @@ impl Renderer {
             }
             let x = f32::from(col) * cell_width;
             let y = f32::from(row) * cell_height;
-            let is_cursor = cursor_visible && cursor.row == row && cursor.col == col;
+            let is_cursor = cursor == Some((row, col));
             if is_cursor {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -598,18 +793,26 @@ impl Renderer {
                     bg,
                 );
             }
-            if cell.attrs.underline {
-                push_background(
-                    &mut self.backgrounds,
+            push_decorations(
+                &mut self.backgrounds,
+                CellBox {
                     view,
                     x,
-                    y + cell_height - 2.0,
-                    cell_width,
-                    2.0,
-                    fg,
-                );
-            }
+                    y,
+                    width: cell_width,
+                    height: cell_height,
+                },
+                baseline,
+                cell.attrs,
+                fg,
+            );
 
+            // The right half of a wide glyph carries the pen style (its
+            // background and decorations are painted above) but its glyph is
+            // drawn once from the leading cell.
+            if cell.wide_tail {
+                continue;
+            }
             if cell.extra.is_none() && cell.ch == ' ' {
                 continue;
             }
@@ -618,22 +821,20 @@ impl Renderer {
                 italic: cell.attrs.italic,
             };
             if let Some(glyph) = self.atlas_glyph(cell, style) {
-                self.glyphs.push(GlyphInstance {
-                    pos: [
-                        clip_x(x + glyph.left as f32, view_width),
-                        clip_y(y + glyph.top as f32, view_height),
-                    ],
-                    size: [
-                        glyph.size[0] / view_width * 2.0,
-                        -glyph.size[1] / view_height * 2.0,
-                    ],
-                    uv_pos: glyph.uv_pos,
-                    uv_size: glyph.uv_size,
-                    color: fg,
-                });
+                let instance = glyph_instance(glyph, x, y, view, fg);
+                if glyph.color {
+                    self.color_glyphs.push(instance);
+                } else {
+                    self.glyphs.push(instance);
+                }
             }
         }
 
+        self.upload_row(row);
+    }
+
+    /// Uploads the pending instance lists into one row's buffers.
+    fn upload_row(&mut self, row: u16) {
         let state = &mut self.rows[usize::from(row)];
         state.background_count = u32::try_from(self.backgrounds.len()).unwrap_or(u32::MAX);
         upload_instances(
@@ -652,6 +853,15 @@ impl Renderer {
             &mut state.glyph_capacity,
             &self.glyphs,
             "glyphs",
+        );
+        state.color_count = u32::try_from(self.color_glyphs.len()).unwrap_or(u32::MAX);
+        upload_instances(
+            &self.device,
+            &self.queue,
+            &mut state.color_buffer,
+            &mut state.color_capacity,
+            &self.color_glyphs,
+            "color glyphs",
         );
     }
 
@@ -678,24 +888,23 @@ impl Renderer {
         Some(placed)
     }
 
-    /// Rasterizes one glyph and allocates it in the atlas.
+    /// Rasterizes one glyph and allocates it in the mask or color atlas.
     fn place_glyph(&mut self, text: &str, style: Style) -> Option<AtlasGlyph> {
-        if self.atlas_full_logged {
-            return None;
-        }
         let glyph = self.fonts.glyph(text, style)?;
         let width = glyph.width;
         let height = glyph.height;
         let left = glyph.left;
         let top = glyph.top;
+        let is_color = glyph.is_color;
         let data = glyph.data.clone();
-        let Some((x, y)) = self.shelf.allocate(width, height) else {
-            tracing::warn!("glyph atlas is full; further glyphs will not render");
-            self.atlas_full_logged = true;
-            return None;
+        let atlas = if is_color {
+            &mut self.color_atlas
+        } else {
+            &mut self.mask_atlas
         };
+        let (x, y) = atlas.allocate(width, height, data)?;
 
-        let placed = AtlasGlyph {
+        Some(AtlasGlyph {
             uv_pos: [x as f32 / ATLAS_SIZE as f32, y as f32 / ATLAS_SIZE as f32],
             uv_size: [
                 width as f32 / ATLAS_SIZE as f32,
@@ -704,44 +913,8 @@ impl Renderer {
             size: [width as f32, height as f32],
             left,
             top,
-        };
-        self.uploads.push(Upload {
-            x,
-            y,
-            width,
-            height,
-            data,
-        });
-        Some(placed)
-    }
-
-    /// Copies pending glyph bitmaps into the atlas texture.
-    fn upload_atlas(&mut self) {
-        for upload in self.uploads.drain(..) {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: upload.x,
-                        y: upload.y,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &upload.data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(upload.width),
-                    rows_per_image: Some(upload.height),
-                },
-                wgpu::Extent3d {
-                    width: upload.width,
-                    height: upload.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+            color: is_color,
+        })
     }
 }
 
@@ -768,6 +941,119 @@ fn empty_glyph_cache<T>() -> [HashMap<T, AtlasGlyph>; 4] {
 /// Style to cache slot: bit 0 is bold, bit 1 is italic.
 fn style_index(style: Style) -> usize {
     usize::from(style.bold) | (usize::from(style.italic) << 1)
+}
+
+/// The rectangle one cell occupies, in physical pixels.
+#[derive(Clone, Copy)]
+struct CellBox {
+    view: [f32; 2],
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+/// Pushes underline and strikethrough quads for one cell.
+///
+/// Underline variants are all built from solid quads line by line: single and
+/// double are one or two bars at the bottom of the cell, dotted and dashed
+/// are runs of short segments, and curly is a stepped wave (axis-aligned
+/// pieces alternating between two heights, the closest a quad list gets to a
+/// zigzag).
+fn push_decorations(
+    out: &mut Vec<BackgroundInstance>,
+    bounds: CellBox,
+    baseline: f32,
+    attrs: Attrs,
+    color: [f32; 4],
+) {
+    let CellBox {
+        view,
+        x,
+        y,
+        width,
+        height,
+    } = bounds;
+    let thickness = (height * 0.1).round().clamp(1.0, 4.0);
+    let bottom = y + height - thickness;
+
+    if attrs.strikethrough {
+        let strike_y = (y + baseline - height * 0.2).clamp(y, bottom);
+        push_background(out, view, x, strike_y, width, thickness, color);
+    }
+
+    match attrs.underline {
+        Underline::None => {}
+        Underline::Single => {
+            push_background(out, view, x, bottom, width, thickness, color);
+        }
+        Underline::Double => {
+            push_background(out, view, x, bottom, width, thickness, color);
+            let upper = (bottom - 2.0 * thickness).max(y);
+            push_background(out, view, x, upper, width, thickness, color);
+        }
+        Underline::Dotted => {
+            let period = (thickness * 3.0).max(2.0);
+            let mut seg_x = x;
+            while seg_x < x + width - 0.5 {
+                let seg_width = thickness.min(x + width - seg_x);
+                push_background(out, view, seg_x, bottom, seg_width, thickness, color);
+                seg_x += period;
+            }
+        }
+        Underline::Dashed => {
+            let segment = thickness * 3.0;
+            let period = thickness * 4.5;
+            let mut seg_x = x;
+            while seg_x < x + width - 0.5 {
+                let seg_width = segment.min(x + width - seg_x);
+                push_background(out, view, seg_x, bottom, seg_width, thickness, color);
+                seg_x += period;
+            }
+        }
+        Underline::Curly => {
+            let step = thickness.max(1.0);
+            let upper = (bottom - thickness).max(y);
+            let mut index = 0u32;
+            let mut seg_x = x;
+            while seg_x < x + width - 0.5 {
+                let seg_width = step.min(x + width - seg_x);
+                let seg_y = if index.is_multiple_of(2) {
+                    bottom
+                } else {
+                    upper
+                };
+                push_background(out, view, seg_x, seg_y, seg_width, thickness, color);
+                seg_x += step;
+                index += 1;
+            }
+        }
+    }
+}
+
+/// Builds the instance for one glyph placed at the cell origin `(x, y)`.
+fn glyph_instance(
+    glyph: AtlasGlyph,
+    x: f32,
+    y: f32,
+    view: [f32; 2],
+    fg: [f32; 4],
+) -> GlyphInstance {
+    let [view_width, view_height] = view;
+    GlyphInstance {
+        pos: [
+            clip_x(x + glyph.left as f32, view_width),
+            clip_y(y + glyph.top as f32, view_height),
+        ],
+        size: [
+            glyph.size[0] / view_width * 2.0,
+            -glyph.size[1] / view_height * 2.0,
+        ],
+        uv_pos: glyph.uv_pos,
+        uv_size: glyph.uv_size,
+        // Color glyphs sample their own RGBA; the tint is unused.
+        color: if glyph.color { [1.0; 4] } else { fg },
+    }
 }
 
 /// Pushes a solid quad in pixel coordinates.
@@ -845,32 +1131,9 @@ fn build_background_pipeline(
     })
 }
 
-/// Creates the glyph atlas texture, its bind-group layout and bind group.
-fn create_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::BindGroupLayout, wgpu::BindGroup) {
-    let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("glyph atlas"),
-        size: wgpu::Extent3d {
-            width: ATLAS_SIZE,
-            height: ATLAS_SIZE,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("glyph sampler"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
-
-    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+/// Creates the bind-group layout shared by both glyph atlases.
+fn create_atlas_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("glyph bind group layout"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
@@ -890,23 +1153,7 @@ fn create_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::BindGroupLayout,
                 count: None,
             },
         ],
-    });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("glyph bind group"),
-        layout: &bind_group_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&atlas_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(&sampler),
-            },
-        ],
-    });
-
-    (atlas_texture, bind_group_layout, bind_group)
+    })
 }
 
 /// Builds the glyph pipeline.
@@ -915,14 +1162,15 @@ fn build_glyph_pipeline(
     shader: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     bind_group_layout: &wgpu::BindGroupLayout,
+    label: &str,
 ) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("glyph layout"),
+        label: Some(label),
         bind_group_layouts: &[Some(bind_group_layout)],
         immediate_size: 0,
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("glyph pipeline"),
+        label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -1080,8 +1328,9 @@ mod tests {
     use au_text::Metrics;
 
     use super::{
-        BASIC_COLORS, DEFAULT_FONT_SIZE, Layout, clamp_scale, font_size_for, indexed,
-        is_srgb_format, output_color, preferred_format, srgb_to_linear, visible_cell_count,
+        Attrs, BASIC_COLORS, CellBox, DEFAULT_FONT_SIZE, Layout, Underline, clamp_scale,
+        font_size_for, indexed, is_srgb_format, output_color, preferred_format, push_decorations,
+        srgb_to_linear, visible_cell_count,
     };
 
     #[test]
@@ -1171,5 +1420,99 @@ mod tests {
         let tiny = Screen::new(4, 2);
         let clamped = Layout::new(800, 600, &tiny, metrics);
         assert_eq!((clamped.cols, clamped.rows), (4, 2));
+        // The baseline is part of the layout: changing it rebuilds rows.
+        let shifted = Layout::new(
+            800,
+            600,
+            &screen,
+            Metrics {
+                baseline: 16.0,
+                ..metrics
+            },
+        );
+        assert_ne!(base, shifted);
+        assert_eq!(shifted.baseline(), 16.0);
+    }
+
+    fn decoration_bounds(attrs: Attrs) -> (Vec<super::BackgroundInstance>, CellBox) {
+        let bounds = CellBox {
+            view: [800.0, 600.0],
+            x: 20.0,
+            y: 40.0,
+            width: 10.0,
+            height: 20.0,
+        };
+        let mut out = Vec::new();
+        push_decorations(&mut out, bounds, 13.5, attrs, [1.0; 4]);
+        (out, bounds)
+    }
+
+    #[test]
+    fn decoration_quads_stay_inside_the_cell() {
+        let cases = [
+            (Attrs::default(), 0),
+            (
+                Attrs {
+                    underline: Underline::Single,
+                    strikethrough: true,
+                    ..Attrs::default()
+                },
+                2,
+            ),
+            (
+                Attrs {
+                    underline: Underline::Double,
+                    ..Attrs::default()
+                },
+                2,
+            ),
+            (
+                Attrs {
+                    underline: Underline::Dotted,
+                    ..Attrs::default()
+                },
+                2,
+            ),
+            (
+                Attrs {
+                    underline: Underline::Dashed,
+                    ..Attrs::default()
+                },
+                2,
+            ),
+            (
+                Attrs {
+                    underline: Underline::Curly,
+                    ..Attrs::default()
+                },
+                5,
+            ),
+            (
+                Attrs {
+                    strikethrough: true,
+                    ..Attrs::default()
+                },
+                1,
+            ),
+        ];
+        for (attrs, expected) in cases {
+            let (quads, bounds) = decoration_bounds(attrs);
+            assert_eq!(quads.len(), expected, "unexpected quad count for {attrs:?}");
+            for quad in &quads {
+                // Undo the clip-space transform to recover pixel bounds.
+                let left = quad.pos[0].midpoint(1.0) * bounds.view[0];
+                let top = (1.0 - quad.pos[1]) / 2.0 * bounds.view[1];
+                let right = left + quad.size[0] / 2.0 * bounds.view[0];
+                let bottom = top - quad.size[1] / 2.0 * bounds.view[1];
+                assert!(quad.size[0] > 0.0 && quad.size[1] < 0.0, "clockwise quad");
+                assert!(
+                    left >= bounds.x - 0.01
+                        && right <= bounds.x + bounds.width + 0.01
+                        && top >= bounds.y - 0.01
+                        && bottom <= bounds.y + bounds.height + 0.01,
+                    "{attrs:?} quad outside cell: {left},{top}..{right},{bottom}"
+                );
+            }
+        }
     }
 }

@@ -8,6 +8,7 @@
 mod input;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use au_core::{DEFAULT_SCROLLBACK, Terminal};
 use au_pty::{DEFAULT_CAPACITY, PtySize, Session, default_shell, spawn_reader_notifying};
@@ -19,6 +20,9 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
+
+/// Time the cursor stays in each blink phase (xterm's default is 530 ms).
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
 /// Events sent from the pty reader thread into the winit event loop.
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +57,11 @@ struct App {
     /// Grid size last applied to the terminal and pty, to skip redundant
     /// reflows when a resize or scale change leaves the grid dimensions alone.
     grid_size: Option<(u16, u16)>,
+    /// Blink phase of the cursor: true while the cursor is in its visible
+    /// phase. Reset to true on any input or pty output.
+    blink_on: bool,
+    /// When the next cursor blink toggle is due.
+    blink_deadline: Instant,
     modifiers: ModifiersState,
     proxy: EventLoopProxy<UserEvent>,
     fatal: Option<RunError>,
@@ -67,6 +76,8 @@ impl App {
             terminal: None,
             renderer: None,
             grid_size: None,
+            blink_on: true,
+            blink_deadline: Instant::now() + CURSOR_BLINK_INTERVAL,
             modifiers: ModifiersState::empty(),
             proxy,
             fatal: None,
@@ -107,8 +118,11 @@ impl App {
                 }
             }
         }
-        if changed && let Some(window) = &self.window {
-            window.request_redraw();
+        if changed {
+            self.reset_blink();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
 
@@ -119,7 +133,22 @@ impl App {
         };
         if let Some(session) = &mut self.session {
             let _ = session.write_all(&bytes);
+            self.reset_blink();
         }
+    }
+
+    /// Restarts the cursor blink cycle in its visible phase.
+    fn reset_blink(&mut self) {
+        self.blink_on = true;
+        self.blink_deadline = Instant::now() + CURSOR_BLINK_INTERVAL;
+    }
+
+    /// Whether the terminal wants a blinking cursor right now.
+    fn cursor_blinking(&self) -> bool {
+        self.terminal.as_ref().is_some_and(|terminal| {
+            let modes = terminal.screen().modes();
+            modes.cursor_visible && modes.cursor_blink
+        })
     }
 
     /// Applies the renderer's current grid size to the terminal and the pty.
@@ -236,10 +265,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => self.send_key(&event),
             WindowEvent::RedrawRequested => {
-                if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &mut self.terminal)
-                    && renderer.draw(terminal.screen())
-                {
-                    terminal.clear_damage();
+                if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &mut self.terminal) {
+                    let modes = *terminal.screen().modes();
+                    let cursor_visible =
+                        modes.cursor_visible && (!modes.cursor_blink || self.blink_on);
+                    if renderer.draw(terminal.screen(), cursor_visible) {
+                        terminal.clear_damage();
+                    }
                 }
             }
             _ => {}
@@ -252,8 +284,22 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_shell_exit();
+        if self.cursor_blinking() {
+            let now = Instant::now();
+            if now >= self.blink_deadline {
+                self.blink_on = !self.blink_on;
+                self.blink_deadline = now + CURSOR_BLINK_INTERVAL;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.blink_deadline));
+        } else {
+            self.blink_on = true;
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 }
 

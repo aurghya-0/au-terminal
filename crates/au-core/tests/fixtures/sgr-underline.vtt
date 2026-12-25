@@ -1,0 +1,2 @@
+#! size=42x2
+\e[4msingle\e[0m \e[4:2mdouble\e[0m \e[4:3mcurly\e[0m \e[4:4mdotted\e[0m \e[4:5mdashed\e[0m \e[9mstrike\e[0m
