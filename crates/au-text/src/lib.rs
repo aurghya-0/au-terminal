@@ -19,6 +19,10 @@ use cosmic_text::{
 /// Default font size in physical pixels at 100% display scaling.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
 
+/// Cell height as a multiple of the font size. Enough room for ascenders and
+/// descenders plus a little leading, independent of which font is selected.
+const LINE_HEIGHT_RATIO: f32 = 1.25;
+
 /// Cell metrics in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
@@ -159,8 +163,12 @@ impl FontSystem {
         buffer.shape_until_scroll(&mut self.fonts, false);
         let run = buffer.layout_runs().next()?;
         let glyph = run.glyphs.first()?;
-        let physical = glyph.physical((0.0, 0.0), 1.0);
-        // `get_image` returns coverage relative to the pen (baseline) position.
+        // Offset the pen vertically to the line's baseline, as cosmic-text's
+        // own renderers do; `physical.y` is then the baseline in cell space.
+        let physical = glyph.physical((0.0, run.line_y), 1.0);
+        // `get_image` returns coverage relative to the pen position: placement
+        // left is measured right from the pen, and top is measured *up* from
+        // the baseline. Negate top so both offsets are cell-relative.
         let image = self
             .swash
             .get_image(&mut self.fonts, physical.cache_key)
@@ -190,7 +198,7 @@ impl FontSystem {
             width,
             height,
             left: physical.x + image.placement.left,
-            top: physical.y + image.placement.top,
+            top: physical.y - image.placement.top,
             data,
         })
     }
@@ -202,9 +210,15 @@ impl Default for FontSystem {
     }
 }
 
+/// Cell height in pixels for a font `size` in physical pixels.
+fn line_height_for(size: f32) -> f32 {
+    (size * LINE_HEIGHT_RATIO).ceil().max(size)
+}
+
 /// Measures the monospace cell metrics for `size` physical pixels.
 fn measure(fonts: &mut CosmicFontSystem, size: f32) -> Metrics {
-    let mut buffer = Buffer::new(fonts, LineMetrics::new(size, size));
+    let line_height = line_height_for(size);
+    let mut buffer = Buffer::new(fonts, LineMetrics::new(size, line_height));
     buffer.set_text(
         "M",
         &Attrs::new().family(Family::Monospace),
@@ -212,17 +226,17 @@ fn measure(fonts: &mut CosmicFontSystem, size: f32) -> Metrics {
         None,
     );
     buffer.shape_until_scroll(fonts, false);
-    let (cell_width, line_height, baseline) =
+    let (cell_width, cell_height, baseline) =
         buffer
             .layout_runs()
             .next()
-            .map_or((size * 0.6, size, size), |run| {
+            .map_or((size * 0.6, line_height, size), |run| {
                 let width = run.glyphs.first().map_or(size * 0.6, |glyph| glyph.w);
-                (width, run.line_height.max(size), run.line_y)
+                (width, run.line_height.max(line_height), run.line_y)
             });
     Metrics {
         cell_width: cell_width.max(1.0).ceil(),
-        cell_height: line_height.ceil(),
+        cell_height: cell_height.ceil(),
         baseline,
     }
 }
@@ -265,6 +279,48 @@ mod tests {
         assert!(glyph.width > 0 && glyph.height > 0);
         assert_eq!(glyph.data.len(), (glyph.width * glyph.height) as usize);
         assert!(glyph.data.iter().any(|&pixel| pixel > 0), "A has ink");
+    }
+
+    #[test]
+    fn glyphs_sit_on_the_baseline_inside_the_cell() {
+        let mut fonts = FontSystem::new();
+        let metrics = fonts.metrics();
+        assert!(
+            metrics.cell_height > metrics.baseline,
+            "a cell needs room below the baseline: {metrics:?}"
+        );
+        // Bitmap bottom edge as a float, to compare against float metrics.
+        let bottom = |glyph: &super::Glyph| {
+            f32::from(i16::try_from(glyph.top).unwrap())
+                + f32::from(u16::try_from(glyph.height).unwrap())
+        };
+        // Capital letters stand on the baseline: bitmap top + height ≈ baseline.
+        let baseline = metrics.baseline.round();
+        for ch in ["A", "M", "H"] {
+            let glyph = fonts
+                .glyph(ch, Style::default())
+                .expect("letter rasterizes");
+            let glyph_bottom = bottom(glyph);
+            assert!(
+                (glyph_bottom - baseline).abs() <= 1.0,
+                "{ch} bottom {glyph_bottom} should rest on baseline {baseline}"
+            );
+            assert!(
+                glyph.top >= 0,
+                "{ch} starts above the cell top: {}",
+                glyph.top
+            );
+            assert!(
+                glyph_bottom <= metrics.cell_height,
+                "{ch} bottom {glyph_bottom} overflows cell height {}",
+                metrics.cell_height
+            );
+        }
+        // Descenders extend below the baseline but stay inside the cell.
+        let glyph = fonts.glyph("g", Style::default()).expect("g rasterizes");
+        let glyph_bottom = bottom(glyph);
+        assert!(glyph_bottom > baseline);
+        assert!(glyph_bottom <= metrics.cell_height);
     }
 
     #[test]

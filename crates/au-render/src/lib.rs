@@ -268,6 +268,9 @@ pub struct Renderer {
 
     fonts: FontSystem,
     scale_factor: f64,
+    /// Whether the swapchain format is sRGB, so palette colors must be
+    /// converted to linear light before reaching the shaders/clear value.
+    srgb_target: bool,
     backgrounds: Vec<BackgroundInstance>,
     glyphs: Vec<GlyphInstance>,
 }
@@ -298,7 +301,8 @@ impl Renderer {
             }))?;
 
         let capabilities = surface.get_capabilities(&adapter);
-        let format = capabilities.formats[0];
+        let format = preferred_format(&capabilities.formats);
+        let srgb_target = is_srgb_format(format);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -353,6 +357,7 @@ impl Renderer {
             atlas_full_logged: false,
             fonts: FontSystem::with_size(font_size_for(scale_factor)),
             scale_factor,
+            srgb_target,
             backgrounds: Vec::new(),
             glyphs: Vec::new(),
             layout: None,
@@ -464,6 +469,7 @@ impl Renderer {
         }
         self.upload_atlas();
 
+        let background = output_color(BACKGROUND, self.srgb_target);
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -481,9 +487,9 @@ impl Renderer {
                     depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: f64::from(BACKGROUND[0]),
-                            g: f64::from(BACKGROUND[1]),
-                            b: f64::from(BACKGROUND[2]),
+                            r: f64::from(background[0]),
+                            g: f64::from(background[1]),
+                            b: f64::from(background[2]),
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -551,6 +557,10 @@ impl Renderer {
         let [view_width, view_height] = view;
         let cursor = screen.cursor();
         let cursor_visible = screen.modes().cursor_visible;
+        let srgb_target = self.srgb_target;
+        // Bit patterns, not float equality: palette colors must match exactly
+        // to skip a redundant background quad over the clear color.
+        let default_background = output_color(BACKGROUND, srgb_target).map(f32::to_bits);
 
         self.backgrounds.clear();
         self.glyphs.clear();
@@ -560,7 +570,10 @@ impl Renderer {
             if cell.wide_tail {
                 continue;
             }
-            let (mut fg, mut bg) = (color(cell.fg, FOREGROUND), color(cell.bg, BACKGROUND));
+            let (mut fg, mut bg) = (
+                color(cell.fg, FOREGROUND, srgb_target),
+                color(cell.bg, BACKGROUND, srgb_target),
+            );
             if cell.attrs.reverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -574,7 +587,7 @@ impl Renderer {
                 std::mem::swap(&mut fg, &mut bg);
             }
 
-            if bg != BACKGROUND || is_cursor {
+            if bg.map(f32::to_bits) != default_background || is_cursor {
                 push_background(
                     &mut self.backgrounds,
                     view,
@@ -965,9 +978,13 @@ fn build_glyph_pipeline(
     })
 }
 
-/// Converts a terminal color into RGBA floats.
-fn color(value: Color, default: [f32; 4]) -> [f32; 4] {
-    match value {
+/// Converts a terminal color into RGBA floats ready for the target surface.
+///
+/// Palette entries are authored in sRGB; an sRGB swapchain expects linear
+/// values (the hardware encodes on write), while a non-sRGB target displays
+/// the values directly.
+fn color(value: Color, default: [f32; 4], srgb_target: bool) -> [f32; 4] {
+    let srgb = match value {
         Color::Default => default,
         Color::Indexed(index) => indexed(index),
         Color::Rgb(r, g, b) => [
@@ -976,7 +993,54 @@ fn color(value: Color, default: [f32; 4]) -> [f32; 4] {
             f32::from(b) / 255.0,
             1.0,
         ],
+    };
+    output_color(srgb, srgb_target)
+}
+
+/// Converts sRGB RGBA to linear RGBA when the target format is sRGB.
+fn output_color(srgb: [f32; 4], srgb_target: bool) -> [f32; 4] {
+    if srgb_target {
+        [
+            srgb_to_linear(srgb[0]),
+            srgb_to_linear(srgb[1]),
+            srgb_to_linear(srgb[2]),
+            srgb[3],
+        ]
+    } else {
+        srgb
     }
+}
+
+/// Standard sRGB transfer function, inverse (encoded value to linear light).
+fn srgb_to_linear(channel: f32) -> f32 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Picks an sRGB swapchain format when available so colors blend in linear
+/// space and are encoded by the hardware.
+fn preferred_format(formats: &[wgpu::TextureFormat]) -> wgpu::TextureFormat {
+    const PREFERRED: [wgpu::TextureFormat; 2] = [
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    ];
+    PREFERRED
+        .iter()
+        .find(|format| formats.contains(format))
+        .copied()
+        .or_else(|| formats.first().copied())
+        .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb)
+}
+
+/// Whether the surface format encodes linear values as sRGB.
+fn is_srgb_format(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+    )
 }
 
 /// Expands a 256-color palette index.
@@ -1017,7 +1081,7 @@ mod tests {
 
     use super::{
         BASIC_COLORS, DEFAULT_FONT_SIZE, Layout, clamp_scale, font_size_for, indexed,
-        visible_cell_count,
+        is_srgb_format, output_color, preferred_format, srgb_to_linear, visible_cell_count,
     };
 
     #[test]
@@ -1045,6 +1109,33 @@ mod tests {
         assert_eq!(visible_cell_count(100, 10.0, 5), 5);
         assert_eq!(visible_cell_count(0, 10.0, 80), 0);
         assert_eq!(visible_cell_count(100, 0.0, 80), 80);
+    }
+
+    #[test]
+    fn srgb_colors_are_linearised_for_srgb_targets() {
+        assert_eq!(srgb_to_linear(0.0), 0.0);
+        assert_eq!(srgb_to_linear(1.0), 1.0);
+        // Mid grey encodes to ~0.214 linear (not 0.5).
+        let mid = srgb_to_linear(0.5);
+        assert!((mid - 0.214).abs() < 0.001, "mid grey: {mid}");
+        // A near-black sRGB background must stay near black on an sRGB target.
+        let linear = output_color(super::BACKGROUND, true);
+        assert!(linear[0] < 0.01, "background linearised: {linear:?}");
+        // Non-sRGB targets take the palette values as authored.
+        assert_eq!(output_color(super::BACKGROUND, false), super::BACKGROUND);
+    }
+
+    #[test]
+    fn preferred_format_prefers_srgb_variants() {
+        use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm};
+        assert_eq!(
+            preferred_format(&[Bgra8Unorm, Bgra8UnormSrgb]),
+            Bgra8UnormSrgb
+        );
+        assert_eq!(preferred_format(&[Rgba8Unorm]), Rgba8Unorm);
+        assert_eq!(preferred_format(&[]), wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert!(is_srgb_format(Bgra8UnormSrgb));
+        assert!(!is_srgb_format(Bgra8Unorm));
     }
 
     #[test]

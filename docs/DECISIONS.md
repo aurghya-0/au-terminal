@@ -134,3 +134,44 @@ its allocator without clearing the texture (old texels become unreferenced
 garbage); damage is row-granular; cursor blink still needs a timer in
 `au-app`.
 
+---
+
+## 0005: Glyphs align to the measured baseline; colors are linearised for sRGB swapchains
+
+**Date:** 2026-12-25 · **Milestone:** M3
+
+**Context:** The first live screenshot showed scrambled, clipped glyphs on a
+grey background. Two independent bugs:
+- `au-text` rasterized with `LayoutGlyph::physical((0, 0))` instead of passing
+  `run.line_y` as the vertical offset, and added swash's `placement.top`
+  (which is measured *upward* from the baseline) instead of subtracting it.
+  Every glyph was therefore drawn near the bottom of the cell and clipped.
+  Cell height was also just the font size, leaving no room for descenders.
+- Palette and default colors were authored as sRGB values but written
+  unchanged to an sRGB swapchain, which treats shader/clear values as linear:
+  the near-black background became mid grey.
+
+**Decision:**
+- `au-text` measures the cell at `1.25 × font_size` (rounded up) so ascenders
+  and descenders fit, and positions glyph bitmaps at
+  `physical.x + placement.left` / `physical.y - placement.top` using the
+  layout run's baseline.
+- `au-render` prefers `Bgra8UnormSrgb`/`Rgba8UnormSrgb` surface formats and
+  converts authored sRGB colors (defaults, 256-color palette, 24-bit RGB,
+  clear color) to linear light with the sRGB transfer function before they
+  reach shaders or `LoadOp::Clear`. If a surface offers only non-sRGB formats,
+  values pass through as authored and blending happens in display space.
+- Unit tests assert capital glyph bottoms sit on the measured baseline inside
+  the cell, descenders stay in the cell, the sRGB transfer function and format
+  preference are correct.
+
+**Why:** Correct baseline alignment and cell leading are prerequisites for any
+terminal UI screenshot; handling color space explicitly avoids dark/light
+mismatches and keeps glyph antialiasing linear where the surface supports it.
+
+**Alternatives:** choosing a non-sRGB swapchain and keeping sRGB values
+(rejected: blend math then runs in encoded space; sRGB formats are widely
+supported); aligning glyphs by `baseline - placement.top` alone without calling
+`physical` (rejected: ignores per-glyph hinted vertical offsets and combining
+mark offsets).
+
