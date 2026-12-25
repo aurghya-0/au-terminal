@@ -63,6 +63,16 @@ fn encode_named(named: NamedKey, mods: ModifiersState) -> Option<Vec<u8>> {
                 out.push(b'\t');
             }
         }
+        NamedKey::Space => {
+            if alt {
+                out.push(0x1b);
+            }
+            if mods.control_key() {
+                out.push(0x00);
+            } else {
+                out.push(b' ');
+            }
+        }
         NamedKey::Escape => out.push(0x1b),
         NamedKey::ArrowUp => out.extend_from_slice(&csi_letter(b'A', mods)),
         NamedKey::ArrowDown => out.extend_from_slice(&csi_letter(b'B', mods)),
@@ -130,8 +140,24 @@ fn ctrl_code(ch: char) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{csi_letter, csi_tilde, ctrl_code};
-    use winit::keyboard::ModifiersState;
+    use super::{csi_letter, csi_tilde, ctrl_code, encode_named};
+    use winit::keyboard::{ModifiersState, NamedKey};
+
+    #[test]
+    fn named_keys_encode_space_with_modifiers() {
+        assert_eq!(
+            encode_named(NamedKey::Space, ModifiersState::empty()),
+            Some(b" ".to_vec())
+        );
+        assert_eq!(
+            encode_named(NamedKey::Space, ModifiersState::CONTROL),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            encode_named(NamedKey::Space, ModifiersState::ALT),
+            Some(vec![0x1b, b' '])
+        );
+    }
 
     #[test]
     fn control_codes_match_ascii_conventions() {
