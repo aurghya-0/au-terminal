@@ -219,3 +219,55 @@ fixtures could not verify style state); a single RGBA atlas for all glyphs
 segments (needs rotated quads or a shader, deferred — the stepped version is
 distinguishable at normal sizes).
 
+---
+
+## 0007: Atlas eviction by full reset; `--trace` frame timings; full-frame replay kept
+
+**Date:** 2026-12-25 · **Milestone:** M3
+
+**Context:** Both glyph atlases (R8 mask, RGBA color) used a shelf allocator
+that never evicted: once full, new glyphs stopped rendering for the rest of
+the process. Separately, M3 requires steady 60 fps while scrolling, and the
+renderer still clears and replays every row's cached buffers each frame
+(swapchain contents are not preserved, so a true partial GPU redraw would
+need an offscreen target and damage-rect blending).
+
+**Decision:**
+
+- **Atlas eviction = reset.** When either atlas fails to allocate during a
+  frame, `Renderer::draw` evicts both atlases (shelf reset, pending uploads
+  dropped, glyph lookup caches cleared) and rebuilds *all* rows in the same
+  frame with fresh allocations. A second overflow in that frame (the working
+  set exceeds a whole atlas) logs a warning and lets the unallocated glyphs
+  drop for that frame. No per-glyph LRU or page table: the whole atlas is a
+  cache, and rebuilding from `FontSystem`'s glyph cache is cheap. `Shelf`
+  also rejects glyphs larger than `ATLAS_SIZE` up front.
+- **Frame timing via `--trace`.** `au --trace` installs a tiny stderr
+  `tracing` subscriber (in the binary; no `tracing-subscriber` dependency).
+  Each presented frame logs `frame`, `draw_us` (whole `Renderer::draw` call,
+  including swapchain acquisition) and `interval_us` since the previous
+  frame. Logging is gated behind `Options::trace` so normal runs pay one
+  branch per frame.
+- **Benchmark and result.** Release build, 599 frames, each feeding 36 lines
+  of 256-color text into a 32-row 960×640 logical window at 125% scaling, so
+  every row is damaged every frame (worst-case full-screen scroll):
+  average interval 16.9 ms ≈ **59.2 fps**, p50 interval 16.7 ms, p95 34.4 ms;
+  `draw_us` average 10.4 ms, p50 12.4 ms, p95 16.1 ms (includes blocking on
+  swapchain acquisition under Fifo presentation). Full-screen scrolling meets
+  the 60 fps target on the development machine (Windows ARM64, DX12) with
+  full-frame replay.
+
+**Why:** Reset-on-overflow is bounded, allocation-free in steady state, has
+no per-glyph bookkeeping, and cannot produce stale atlas references because
+the full-row rebuild happens in the same frame. The measurement shows the
+current replay path is not the bottleneck (it sits behind vsync), so the
+added complexity of an offscreen frame plus damage-rect composite is not
+justified yet.
+
+**Alternatives:** LRU/shelf-per-glyph eviction (more state and still needs a
+full-row rebuild when entries change); multiple atlas pages with a texture
+array and per-glyph layer index (2–4× memory and shader/pipeline changes);
+offscreen render target copied to the swapchain with damage scissors (deferred
+until profiling shows row rebuild or replay time mattering on slower GPUs or
+at larger resolutions).
+

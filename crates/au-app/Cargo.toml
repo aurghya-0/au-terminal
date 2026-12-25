@@ -12,6 +12,7 @@ au-pty.workspace = true
 au-render.workspace = true
 crossbeam-channel.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 winit.workspace = true
 
 [lints]

@@ -111,6 +111,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "au-app",
+ "tracing",
 ]
 
 [[package]]
@@ -122,6 +123,7 @@ dependencies = [
  "au-render",
  "crossbeam-channel",
  "thiserror 2.0.23",
+ "tracing",
  "winit",
 ]
 

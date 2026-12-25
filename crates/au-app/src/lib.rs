@@ -31,6 +31,13 @@ enum UserEvent {
     PtyOutput,
 }
 
+/// Runtime options passed to [`run`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Emit per-frame timing lines through `tracing` (`--trace`).
+    pub trace: bool,
+}
+
 /// Errors that can occur while starting or running the application.
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -62,13 +69,19 @@ struct App {
     blink_on: bool,
     /// When the next cursor blink toggle is due.
     blink_deadline: Instant,
+    /// Whether per-frame timings are logged.
+    trace: bool,
+    /// Frames presented so far (trace mode frame counter).
+    frames_presented: u64,
+    /// When the last frame was presented (trace mode interval source).
+    last_present: Option<Instant>,
     modifiers: ModifiersState,
     proxy: EventLoopProxy<UserEvent>,
     fatal: Option<RunError>,
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
+    fn new(proxy: EventLoopProxy<UserEvent>, options: Options) -> Self {
         Self {
             window: None,
             session: None,
@@ -78,6 +91,9 @@ impl App {
             grid_size: None,
             blink_on: true,
             blink_deadline: Instant::now() + CURSOR_BLINK_INTERVAL,
+            trace: options.trace,
+            frames_presented: 0,
+            last_present: None,
             modifiers: ModifiersState::empty(),
             proxy,
             fatal: None,
@@ -149,6 +165,28 @@ impl App {
             let modes = terminal.screen().modes();
             modes.cursor_visible && modes.cursor_blink
         })
+    }
+
+    /// Logs how long the frame took to submit and how long it has been since
+    /// the previous presented frame, when `--trace` is on.
+    fn record_frame(&mut self, started: Instant) {
+        if !self.trace {
+            return;
+        }
+        let now = Instant::now();
+        let draw_us = u64::try_from(now.duration_since(started).as_micros()).unwrap_or(u64::MAX);
+        self.frames_presented += 1;
+        let frame = self.frames_presented;
+        match self.last_present.replace(now) {
+            Some(previous) => {
+                let interval_us =
+                    u64::try_from(now.duration_since(previous).as_micros()).unwrap_or(u64::MAX);
+                tracing::info!(frame, draw_us, interval_us, "frame presented");
+            }
+            None => {
+                tracing::info!(frame, draw_us, "first frame presented");
+            }
+        }
     }
 
     /// Applies the renderer's current grid size to the terminal and the pty.
@@ -265,13 +303,23 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::KeyboardInput { event, .. } => self.send_key(&event),
             WindowEvent::RedrawRequested => {
-                if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &mut self.terminal) {
+                let started = Instant::now();
+                let presented = if let (Some(renderer), Some(terminal)) =
+                    (&mut self.renderer, &mut self.terminal)
+                {
                     let modes = *terminal.screen().modes();
                     let cursor_visible =
                         modes.cursor_visible && (!modes.cursor_blink || self.blink_on);
-                    if renderer.draw(terminal.screen(), cursor_visible) {
+                    let presented = renderer.draw(terminal.screen(), cursor_visible);
+                    if presented {
                         terminal.clear_damage();
                     }
+                    presented
+                } else {
+                    false
+                };
+                if presented {
+                    self.record_frame(started);
                 }
             }
             _ => {}
@@ -309,11 +357,11 @@ impl ApplicationHandler<UserEvent> for App {
 /// Returns [`RunError`] if the event loop cannot start, the window cannot
 /// be created, the renderer cannot initialize, or the shell cannot be
 /// spawned.
-pub fn run() -> Result<(), RunError> {
+pub fn run(options: Options) -> Result<(), RunError> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(proxy);
+    let mut app = App::new(proxy, options);
     event_loop.run_app(&mut app)?;
     match app.fatal.take() {
         Some(err) => Err(err),

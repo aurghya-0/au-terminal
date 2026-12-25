@@ -186,6 +186,9 @@ struct Shelf {
 
 impl Shelf {
     fn allocate(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
+        if width > ATLAS_SIZE || height > ATLAS_SIZE {
+            return None;
+        }
         if self.x + width > ATLAS_SIZE {
             self.x = 0;
             self.y += self.height;
@@ -217,7 +220,9 @@ struct Atlas {
     bind_group: wgpu::BindGroup,
     shelf: Shelf,
     uploads: Vec<Upload>,
-    full_logged: bool,
+    /// Set when an allocation failed; the frame loop evicts the caches and
+    /// retries once with a fresh atlas.
+    overflowed: bool,
     /// Bytes per pixel stored in the texture (1 for R8, 4 for RGBA8).
     channels: u32,
 }
@@ -275,12 +280,12 @@ impl Atlas {
                 height: 0,
             },
             uploads: Vec::new(),
-            full_logged: false,
+            overflowed: false,
             channels,
         }
     }
 
-    /// Resets the allocator and caches; old texels become unreachable.
+    /// Resets the allocator and uploads; old texels become unreachable.
     fn reset(&mut self) {
         self.shelf = Shelf {
             x: 0,
@@ -288,17 +293,19 @@ impl Atlas {
             height: 0,
         };
         self.uploads.clear();
-        self.full_logged = false;
+        self.overflowed = false;
     }
 
     /// Allocates space for a glyph and queues its bitmap for upload.
+    ///
+    /// Returns `None` when the shelf is full; the caller evicts the caches
+    /// and rebuilds the frame with a fresh atlas.
     fn allocate(&mut self, width: u32, height: u32, data: Vec<u8>) -> Option<(u32, u32)> {
-        if self.full_logged {
+        if self.overflowed {
             return None;
         }
         let Some(position) = self.shelf.allocate(width, height) else {
-            tracing::warn!("glyph atlas is full; further glyphs will not render");
-            self.full_logged = true;
+            self.overflowed = true;
             return None;
         };
         self.uploads.push(Upload {
@@ -557,14 +564,21 @@ impl Renderer {
         }
         self.scale_factor = scale_factor;
         self.fonts.set_size(font_size_for(scale_factor));
-        self.mask_atlas.reset();
-        self.color_atlas.reset();
-        self.simple_glyphs = empty_glyph_cache();
-        self.cluster_glyphs = empty_glyph_cache();
+        self.evict_glyph_caches();
         self.layout = None;
         self.rows.clear();
         self.last_cursor = None;
         true
+    }
+
+    /// Evicts every cached glyph: both atlases go back to empty shelves and
+    /// the glyph lookup caches are cleared. The caller must rebuild every row
+    /// so no instance still points at a stale atlas location.
+    fn evict_glyph_caches(&mut self) {
+        self.mask_atlas.reset();
+        self.color_atlas.reset();
+        self.simple_glyphs = empty_glyph_cache();
+        self.cluster_glyphs = empty_glyph_cache();
     }
 
     /// Cell size in physical pixels, derived from the font metrics.
@@ -631,27 +645,7 @@ impl Renderer {
         }
 
         let cursor = cursor_visible.then(|| (screen.cursor().row, screen.cursor().col));
-        let damage = screen.damage();
-        if layout_changed || damage.is_full() {
-            for row in 0..layout.rows {
-                self.rebuild_row(screen, cursor, row);
-            }
-        } else {
-            for row in damage.changed_rows() {
-                if row < layout.rows {
-                    self.rebuild_row(screen, cursor, row);
-                }
-            }
-            // A blink or visibility toggle changes the cursor without touching
-            // the grid, so rebuild the rows the cursor left or arrived on.
-            if cursor != self.last_cursor {
-                for (row, _) in self.last_cursor.into_iter().chain(cursor) {
-                    if row < layout.rows && !damage.includes(row) {
-                        self.rebuild_row(screen, cursor, row);
-                    }
-                }
-            }
-        }
+        self.update_rows(screen, layout, layout_changed, cursor);
         self.mask_atlas.upload(&self.queue);
         self.color_atlas.upload(&self.queue);
 
@@ -739,6 +733,60 @@ impl Renderer {
                     return None;
                 }
             }
+        }
+    }
+
+    /// Rebuilds and uploads the row buffers for the damaged rows.
+    ///
+    /// If either glyph atlas overflows while rasterizing, every cached glyph
+    /// is evicted and all rows are rebuilt once with fresh allocations.
+    fn update_rows(
+        &mut self,
+        screen: &Screen,
+        layout: Layout,
+        layout_changed: bool,
+        cursor: Option<(u16, u16)>,
+    ) {
+        let damage = screen.damage();
+        let mut rebuild_all = layout_changed || damage.is_full();
+        let mut evicted = false;
+        loop {
+            if rebuild_all {
+                for row in 0..layout.rows {
+                    self.rebuild_row(screen, cursor, row);
+                }
+            } else {
+                for row in damage.changed_rows() {
+                    if row < layout.rows {
+                        self.rebuild_row(screen, cursor, row);
+                    }
+                }
+                // A blink or visibility toggle changes the cursor without
+                // touching the grid, so rebuild the rows the cursor left or
+                // arrived on.
+                if cursor != self.last_cursor {
+                    for (row, _) in self.last_cursor.into_iter().chain(cursor) {
+                        if row < layout.rows && !damage.includes(row) {
+                            self.rebuild_row(screen, cursor, row);
+                        }
+                    }
+                }
+            }
+            if !self.mask_atlas.overflowed && !self.color_atlas.overflowed {
+                return;
+            }
+            if evicted {
+                // A single frame needs more glyphs than the atlas can hold;
+                // stop retrying and leave those glyphs unrasterized.
+                tracing::warn!(
+                    "glyph atlas cannot hold this frame's glyphs; some glyphs will not render"
+                );
+                return;
+            }
+            tracing::debug!("glyph atlas full; evicting cached glyphs and rebuilding the frame");
+            evicted = true;
+            self.evict_glyph_caches();
+            rebuild_all = true;
         }
     }
 
@@ -1328,9 +1376,9 @@ mod tests {
     use au_text::Metrics;
 
     use super::{
-        Attrs, BASIC_COLORS, CellBox, DEFAULT_FONT_SIZE, Layout, Underline, clamp_scale,
-        font_size_for, indexed, is_srgb_format, output_color, preferred_format, push_decorations,
-        srgb_to_linear, visible_cell_count,
+        ATLAS_SIZE, Attrs, BASIC_COLORS, CellBox, DEFAULT_FONT_SIZE, Layout, Shelf, Underline,
+        clamp_scale, font_size_for, indexed, is_srgb_format, output_color, preferred_format,
+        push_decorations, srgb_to_linear, visible_cell_count,
     };
 
     #[test]
@@ -1358,6 +1406,36 @@ mod tests {
         assert_eq!(visible_cell_count(100, 10.0, 5), 5);
         assert_eq!(visible_cell_count(0, 10.0, 80), 0);
         assert_eq!(visible_cell_count(100, 0.0, 80), 80);
+    }
+
+    #[test]
+    fn shelf_allocates_rows_and_reports_full() {
+        let mut shelf = Shelf {
+            x: 0,
+            y: 0,
+            height: 0,
+        };
+        assert_eq!(shelf.allocate(10, 16), Some((0, 0)));
+        assert_eq!(shelf.allocate(10, 20), Some((10, 0)));
+        // A full-width glyph wraps to a new row below the tallest glyph.
+        let wide = shelf.allocate(ATLAS_SIZE, 12);
+        assert_eq!(wide, Some((0, 20)));
+        assert_eq!(shelf.allocate(10, 16), Some((0, 32)));
+        // A glyph taller or wider than the atlas never fits.
+        let mut empty = Shelf {
+            x: 0,
+            y: 0,
+            height: 0,
+        };
+        assert_eq!(empty.allocate(ATLAS_SIZE + 1, 16), None);
+        assert_eq!(empty.allocate(ATLAS_SIZE, ATLAS_SIZE), Some((0, 0)));
+        // After filling the atlas there is no room left at any origin.
+        assert_eq!(empty.allocate(1, 1), None);
+        // Resetting the shelf makes room again (atlas eviction).
+        empty.x = 0;
+        empty.y = 0;
+        empty.height = 0;
+        assert_eq!(empty.allocate(10, 16), Some((0, 0)));
     }
 
     #[test]

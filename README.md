@@ -44,7 +44,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 | M0 — Scaffolding | Done | Workspace layout, pinned toolchain, lints, three-OS CI, window opens |
 | M1 — PTY plumbing | Done | Own PTY layer, shell detection, bounded reader thread, process-tree cleanup |
 | M2 — Terminal core | Mostly done | Parser, grid, scrollback/reflow, SGR, alt screen, wide chars, combining marks; remaining: full grapheme clustering, DECRQSS/DCS details |
-| M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction and offscreen partial redraws deferred |
+| M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction via full reset, `--trace` frame timings; offscreen partial redraws deferred (full-frame replay measured at ~59 fps full-screen scroll) |
 | M4 — Interaction | Started | Basic key forwarding works; full input encoding, mouse reporting, selection, copy/paste and scrolling not yet |
 | M5 — Configuration | Not started | `au-config` and CLI flags are placeholders |
 | M6 — Platform hardening + tabs | Planned | IME, Wayland scaling, ConPTY edge cases, tabs, multiple windows |
@@ -84,7 +84,10 @@ selection and copy/paste, config/themes, tabs/splits, image protocols.
   specified in sRGB.
 - Row-level damage tracking: only rows changed since the last presented frame
   are reshaped and re-uploaded.
+- Full glyph cache eviction: when an atlas fills, both atlases reset and the
+  frame rebuilds with fresh allocations (bounded memory, no permanent loss).
 - Scale-factor-driven font size, and a 530 ms cursor blink timer in `au-app`.
+- `--trace` logs per-frame `draw_us` and `interval_us` timing lines to stderr.
 
 ### PTY and process management (`au-pty`)
 
@@ -184,8 +187,9 @@ cargo run -p au
 ```
 
 The binary currently opens a 960×640 window, starts the auto-detected shell
-and runs an interactive session. CLI flags and configuration files are not
-wired up yet.
+and runs an interactive session. `cargo run -p au -- --trace` prints
+per-frame timing lines to stderr. Other CLI flags and configuration files are
+not wired up yet.
 
 ## Testing
 
