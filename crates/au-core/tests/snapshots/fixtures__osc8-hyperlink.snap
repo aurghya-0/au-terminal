@@ -1,0 +1,25 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+docs and more
+plain        linked
+
+cursor: 1;5
+1,13: fg=default bg=default underline
+1,14: fg=default bg=default underline
+1,15: fg=default bg=default underline
+1,16: fg=default bg=default underline
+1,17: fg=default bg=default underline
+1,18: fg=default bg=default underline
+0,0: link=https://example.com/doc id=doc
+0,1: link=https://example.com/doc id=doc
+0,2: link=https://example.com/doc id=doc
+0,3: link=https://example.com/doc id=doc
+1,13: link=https://example.org
+1,14: link=https://example.org
+1,15: link=https://example.org
+1,16: link=https://example.org
+1,17: link=https://example.org
+1,18: link=https://example.org
+scrollback: 0

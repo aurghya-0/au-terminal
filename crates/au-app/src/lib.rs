@@ -5,25 +5,34 @@
 //! closing the window kills the whole process tree. The window is drawn by
 //! [`au_render::Renderer`].
 
+mod clipboard;
 mod input;
+mod open;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use au_core::{DEFAULT_SCROLLBACK, Terminal};
+use au_core::{ClipboardRequest, DEFAULT_SCROLLBACK, MouseMode, Terminal};
 use au_input::{KeyModes, MouseAction, MouseButton, MouseEvent};
 use au_pty::{DEFAULT_CAPACITY, PtySize, Session, default_shell, spawn_reader_notifying};
 use au_render::Renderer;
+use clipboard::Clipboard;
 use crossbeam_channel::Receiver;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{MouseScrollDelta, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 /// Time the cursor stays in each blink phase (xterm's default is 530 ms).
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
+/// Maximum delay between two clicks on the same cell for a double/triple click.
+const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Lines scrolled per wheel notch.
+const WHEEL_SCROLL_LINES: usize = 3;
 
 /// Events sent from the pty reader thread into the winit event loop.
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +46,19 @@ enum UserEvent {
 pub struct Options {
     /// Emit per-frame timing lines through `tracing` (`--trace`).
     pub trace: bool,
+    /// Allow OSC 52 clipboard writes and queries (`--allow-osc52`).
+    /// Denied by default so terminal output cannot silently read or replace
+    /// the system clipboard.
+    pub allow_osc52: bool,
+}
+
+/// Last click used to detect double and triple clicks.
+#[derive(Clone, Copy, Debug)]
+struct ClickState {
+    time: Instant,
+    row: u16,
+    col: u16,
+    count: u8,
 }
 
 /// Errors that can occur while starting or running the application.
@@ -56,6 +78,9 @@ pub enum RunError {
     Shell(#[from] std::io::Error),
 }
 
+// The app tracks several independent UI flags (blink phase, drag state,
+// trace logging, clipboard policy); separate enums would not be clearer.
+#[allow(clippy::struct_excessive_bools)]
 struct App {
     window: Option<Arc<Window>>,
     session: Option<Session>,
@@ -80,6 +105,20 @@ struct App {
     pointer: (f64, f64),
     /// Pressed mouse buttons (left, middle, right) for drag reporting.
     mouse_pressed: [bool; 3],
+    /// Lazy system clipboard handle for copy/paste and allowed OSC 52.
+    clipboard: Clipboard,
+    /// Whether OSC 52 requests are applied (false = deny policy).
+    allow_osc52: bool,
+    /// URI of the hyperlink under the pointer, if any.
+    hover_link: Option<String>,
+    /// True while a left-button drag is extending a selection.
+    selecting: bool,
+    /// True once the current drag moved the selection head.
+    selection_dragged: bool,
+    /// Last click for double/triple click detection.
+    last_click: Option<ClickState>,
+    /// Fractional scroll lines accumulated from pixel-precise wheel input.
+    scroll_accum: f64,
     modifiers: ModifiersState,
     proxy: EventLoopProxy<UserEvent>,
     fatal: Option<RunError>,
@@ -101,6 +140,13 @@ impl App {
             last_present: None,
             pointer: (0.0, 0.0),
             mouse_pressed: [false; 3],
+            clipboard: Clipboard::new(),
+            allow_osc52: options.allow_osc52,
+            hover_link: None,
+            selecting: false,
+            selection_dragged: false,
+            last_click: None,
+            scroll_accum: 0.0,
             modifiers: ModifiersState::empty(),
             proxy,
             fatal: None,
@@ -122,8 +168,8 @@ impl App {
     }
 
     /// Feeds everything queued in the pty channel into the terminal, and
-    /// answers queries (cursor position, device attributes) that the
-    /// terminal queued responses for.
+    /// answers queries (cursor position, device attributes, allowed OSC 52)
+    /// that the terminal queued responses for.
     fn drain_output(&mut self) {
         let mut changed = false;
         if let Some(output) = &self.output {
@@ -142,15 +188,88 @@ impl App {
             }
         }
         if changed {
+            self.handle_clipboard_requests();
+            self.update_hover();
             self.reset_blink();
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
+            self.request_redraw();
         }
     }
 
-    /// Forwards a key press to the shell.
-    fn send_key(&mut self, event: &winit::event::KeyEvent) {
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn flush_responses(&mut self) {
+        let Some(terminal) = &mut self.terminal else {
+            return;
+        };
+        if terminal.responses().is_empty() {
+            return;
+        }
+        if let Some(session) = &mut self.session {
+            let _ = session.write_all(terminal.responses());
+        }
+        terminal.clear_responses();
+    }
+
+    /// Applies pending OSC 52 requests according to the clipboard policy.
+    /// Denied by default; `--allow-osc52` enables writes and queries.
+    fn handle_clipboard_requests(&mut self) {
+        let requests = {
+            let Some(terminal) = &mut self.terminal else {
+                return;
+            };
+            if terminal.clipboard_requests().is_empty() {
+                return;
+            }
+            let requests = terminal.clipboard_requests().to_vec();
+            terminal.clear_clipboard_requests();
+            requests
+        };
+        if !self.allow_osc52 {
+            tracing::debug!("denied OSC 52 clipboard request (use --allow-osc52 to allow)");
+            return;
+        }
+        for request in requests {
+            match request {
+                ClipboardRequest::Set { data, .. } => {
+                    let text = String::from_utf8_lossy(&data).into_owned();
+                    self.clipboard.set_text(&text);
+                }
+                ClipboardRequest::Query { target } => {
+                    let text = self.clipboard.get_text().unwrap_or_default();
+                    if let Some(terminal) = &mut self.terminal {
+                        terminal.clipboard_response(target, text.as_bytes());
+                    }
+                }
+            }
+        }
+        self.flush_responses();
+    }
+
+    /// Forwards a key press to the shell, or handles terminal shortcuts.
+    fn send_key(&mut self, event: &KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        if let Some(shortcut) = input::shortcut(&event.logical_key, self.modifiers) {
+            match shortcut {
+                input::Shortcut::Copy => self.copy_selection(),
+                input::Shortcut::Paste => self.paste_clipboard(),
+            }
+            return;
+        }
+        if let Some(scroll) = input::scroll_shortcut(&event.logical_key, self.modifiers) {
+            let view_scrolls = self.terminal.as_ref().is_some_and(|terminal| {
+                terminal.screen().modes().mouse == MouseMode::Off && !terminal.is_alternate_screen()
+            });
+            if view_scrolls {
+                self.scroll_view(scroll);
+                return;
+            }
+        }
         let Some(terminal) = &self.terminal else {
             return;
         };
@@ -161,15 +280,133 @@ impl App {
         }
     }
 
-    /// Writes input bytes to the shell and restarts the blink cycle.
+    /// Writes user input to the shell: snaps the view to the live bottom,
+    /// then writes the bytes and restarts the blink cycle.
     fn write_input(&mut self, bytes: &[u8]) {
+        if let Some(terminal) = &mut self.terminal
+            && terminal.scroll_to_bottom()
+        {
+            self.request_redraw();
+        }
+        self.write_raw_input(bytes);
+    }
+
+    /// Writes bytes to the shell and restarts the blink cycle without
+    /// touching the scrollback view (used for focus and query replies).
+    fn write_raw_input(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         if let Some(session) = &mut self.session {
             let _ = session.write_all(bytes);
             self.reset_blink();
         }
     }
 
-    /// Converts the last pointer position to a 0-based cell in the grid.
+    /// Copies the active selection to the system clipboard.
+    fn copy_selection(&mut self) {
+        let Some(text) = self.terminal.as_ref().and_then(Terminal::selection_text) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.clipboard.set_text(&text);
+    }
+
+    /// Sends clipboard text to the shell, wrapped in bracketed paste markers
+    /// when the application enabled mode 2004.
+    fn paste_clipboard(&mut self) {
+        let Some(text) = self.clipboard.get_text() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.screen().modes().bracketed_paste);
+        let mut bytes = Vec::new();
+        au_input::encode_paste(&text, bracketed, &mut bytes);
+        self.write_input(&bytes);
+    }
+
+    /// Applies a keyboard scroll action to the scrollback view.
+    fn scroll_view(&mut self, action: input::ViewScroll) {
+        let Some(terminal) = &self.terminal else {
+            return;
+        };
+        let page = usize::from(terminal.screen().rows().saturating_sub(1)).max(1);
+        let Some(terminal) = &mut self.terminal else {
+            return;
+        };
+        let changed = match action {
+            input::ViewScroll::LineUp => terminal.scroll_view_up(1),
+            input::ViewScroll::LineDown => terminal.scroll_view_down(1),
+            input::ViewScroll::PageUp => terminal.scroll_view_up(page),
+            input::ViewScroll::PageDown => terminal.scroll_view_down(page),
+            input::ViewScroll::Top => terminal.scroll_to_top(),
+            input::ViewScroll::Bottom => terminal.scroll_to_bottom(),
+        };
+        if changed {
+            self.request_redraw();
+            self.update_hover();
+        }
+    }
+
+    /// Scrolls the viewport by `lines` in the given direction.
+    fn scroll_lines(&mut self, up: bool, lines: usize) {
+        let Some(terminal) = &mut self.terminal else {
+            return;
+        };
+        let changed = if up {
+            terminal.scroll_view_up(lines)
+        } else {
+            terminal.scroll_view_down(lines)
+        };
+        if changed {
+            self.request_redraw();
+            self.update_hover();
+        }
+    }
+
+    /// Maps a wheel event to scrollback scrolling when mouse reporting is off.
+    // Coordinates are pixel counts below the window size and line counts from
+    // the OS, so truncation to whole lines is intentional.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn scroll_wheel(&mut self, delta: MouseScrollDelta) {
+        let (up, lines) = match delta {
+            MouseScrollDelta::LineDelta(_, y) => {
+                if y == 0.0 {
+                    return;
+                }
+                let notches = (y.abs().ceil().max(1.0) as usize).max(1);
+                (y > 0.0, notches.saturating_mul(WHEEL_SCROLL_LINES))
+            }
+            MouseScrollDelta::PixelDelta(position) => {
+                let cell_height = self
+                    .renderer
+                    .as_ref()
+                    .map_or(1.0, |renderer| f64::from(renderer.cell_size().1.max(1)));
+                self.scroll_accum += position.y / cell_height;
+                let whole = self.scroll_accum.trunc();
+                if whole == 0.0 {
+                    return;
+                }
+                self.scroll_accum -= whole;
+                (whole > 0.0, (whole.abs() as usize).max(1))
+            }
+        };
+        self.scroll_lines(up, lines);
+    }
+
+    /// Converts the last pointer position to a 0-based visible cell in the
+    /// grid.
     // Coordinates here are non-negative pixel counts below the window size,
     // so truncation to an integer cell index is intentional.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -190,6 +427,146 @@ impl App {
         Some((u16::try_from(col).ok()?, u16::try_from(row).ok()?))
     }
 
+    /// Like [`Self::pointer_cell`] but clamps positions outside the grid to
+    /// the nearest cell (used while dragging a selection out of the window).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn pointer_cell_clamped(&self) -> Option<(u16, u16)> {
+        let renderer = self.renderer.as_ref()?;
+        let terminal = self.terminal.as_ref()?;
+        let (cell_width, cell_height) = renderer.cell_size();
+        let (x, y) = self.pointer;
+        let col = (x.max(0.0) / f64::from(cell_width.max(1))).floor() as u32;
+        let row = (y.max(0.0) / f64::from(cell_height.max(1))).floor() as u32;
+        let screen = terminal.screen();
+        let col = col.min(u32::from(screen.cols().saturating_sub(1)));
+        let row = row.min(u32::from(screen.rows().saturating_sub(1)));
+        Some((u16::try_from(col).ok()?, u16::try_from(row).ok()?))
+    }
+
+    /// Handles a left press while mouse reporting is off: starts or expands
+    /// a selection, or opens a hyperlink when Ctrl/Cmd is held.
+    fn begin_selection_click(&mut self) {
+        let Some((col, row)) = self.pointer_cell() else {
+            return;
+        };
+        if self.modifiers.control_key() || self.modifiers.super_key() {
+            let uri = self.terminal.as_ref().and_then(|terminal| {
+                terminal
+                    .viewport()
+                    .hyperlink(row, col)
+                    .map(|link| link.uri().to_string())
+            });
+            if let Some(uri) = uri {
+                open::open_uri(&uri);
+                self.selecting = false;
+                return;
+            }
+        }
+        if self.modifiers.shift_key()
+            && self
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.selection().is_some())
+        {
+            let changed = self
+                .terminal
+                .as_mut()
+                .is_some_and(|terminal| terminal.selection_extend(row, col));
+            if changed {
+                self.request_redraw();
+            }
+            self.selecting = false;
+            return;
+        }
+        let now = Instant::now();
+        let count = match self.last_click {
+            Some(last)
+                if last.row == row
+                    && last.col == col
+                    && now.duration_since(last.time) <= MULTI_CLICK_INTERVAL =>
+            {
+                (last.count % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some(ClickState {
+            time: now,
+            row,
+            col,
+            count,
+        });
+        let changed = self.terminal.as_mut().is_some_and(|terminal| match count {
+            1 => terminal.selection_start(row, col),
+            2 => terminal.selection_word(row, col),
+            _ => terminal.selection_line(row, col),
+        });
+        self.selecting = true;
+        self.selection_dragged = false;
+        if changed {
+            self.request_redraw();
+        }
+    }
+
+    /// Handles the left release: a plain single click without a drag clears
+    /// the selection; word/line click selections remain.
+    fn finish_selection_click(&mut self) {
+        if !self.selecting {
+            return;
+        }
+        self.selecting = false;
+        let plain_click =
+            !self.selection_dragged && self.last_click.is_some_and(|click| click.count == 1);
+        if plain_click {
+            let changed = self
+                .terminal
+                .as_mut()
+                .is_some_and(Terminal::clear_selection);
+            if changed {
+                self.request_redraw();
+            }
+        }
+        self.selection_dragged = false;
+    }
+
+    /// Extends the active selection to the clamped pointer cell while dragging.
+    fn drag_selection(&mut self) {
+        let Some((col, row)) = self.pointer_cell_clamped() else {
+            return;
+        };
+        let changed = self
+            .terminal
+            .as_mut()
+            .is_some_and(|terminal| terminal.selection_extend(row, col));
+        if changed {
+            self.selection_dragged = true;
+            self.request_redraw();
+        }
+    }
+
+    /// Updates the pointer cursor while hovering over an OSC 8 hyperlink.
+    fn update_hover(&mut self) {
+        let link = self.pointer_cell().and_then(|(col, row)| {
+            self.terminal.as_ref().and_then(|terminal| {
+                terminal
+                    .viewport()
+                    .hyperlink(row, col)
+                    .map(|link| link.uri().to_string())
+            })
+        });
+        if link == self.hover_link {
+            return;
+        }
+        self.hover_link = link;
+        if let Some(window) = &self.window {
+            let icon = if self.hover_link.is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+            window.set_cursor(icon);
+        }
+    }
+
     /// The button currently held for drag motion events.
     fn held_button(&self) -> MouseButton {
         if self.mouse_pressed[0] {
@@ -204,14 +581,23 @@ impl App {
     }
 
     /// Reports a mouse event to the terminal application when reporting is
-    /// enabled.
+    /// enabled. Coordinates refer to the live screen (scrollback rows and a
+    /// scrolled-back viewport are not reported).
     fn send_mouse_event(&mut self, button: MouseButton, action: MouseAction) {
-        let Some((col, row)) = self.pointer_cell() else {
+        let Some((col, view_row)) = self.pointer_cell() else {
             return;
         };
         let Some(terminal) = &self.terminal else {
             return;
         };
+        let offset = u16::try_from(terminal.scroll_offset()).unwrap_or(u16::MAX);
+        let Some(row) = view_row.checked_sub(offset) else {
+            return;
+        };
+        let screen = terminal.screen();
+        if row >= screen.rows() || col >= screen.cols() {
+            return;
+        }
         let event = MouseEvent {
             button,
             action,
@@ -220,7 +606,7 @@ impl App {
             modifiers: input::modifiers(self.modifiers),
         };
         let mut bytes = Vec::new();
-        if au_input::encode_mouse(event, terminal.screen().modes(), &mut bytes) {
+        if au_input::encode_mouse(event, screen.modes(), &mut bytes) {
             self.write_input(&bytes);
         }
     }
@@ -293,6 +679,137 @@ impl App {
             }
         }
     }
+
+    fn handle_resize(&mut self, size: PhysicalSize<u32>) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.resize(size.width, size.height);
+        }
+        self.sync_grid_size();
+        self.reset_pointer_state();
+        self.update_hover();
+        self.request_redraw();
+    }
+
+    fn handle_scale_factor(&mut self, scale_factor: f64) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_scale_factor(scale_factor);
+        }
+        self.sync_grid_size();
+        self.reset_pointer_state();
+        self.update_hover();
+        self.request_redraw();
+    }
+
+    /// Drops in-progress drag/click state after the cell grid moved or
+    /// changed size.
+    fn reset_pointer_state(&mut self) {
+        self.selecting = false;
+        self.selection_dragged = false;
+        self.last_click = None;
+    }
+
+    fn handle_pointer_moved(&mut self, position: PhysicalPosition<f64>) {
+        self.pointer = (position.x, position.y);
+        if self.selecting && self.mouse_pressed[0] {
+            self.drag_selection();
+        }
+        let button = self.held_button();
+        self.send_mouse_event(button, MouseAction::Motion);
+        self.update_hover();
+    }
+
+    fn handle_mouse_input(&mut self, state: ElementState, button: winit::event::MouseButton) {
+        let Some(input_button) = input::mouse_button(button) else {
+            return;
+        };
+        let pressed = state == ElementState::Pressed;
+        let slot = match input_button {
+            MouseButton::Left => Some(0),
+            MouseButton::Middle => Some(1),
+            MouseButton::Right => Some(2),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            self.mouse_pressed[slot] = pressed;
+        }
+        let mouse_reporting = self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.screen().modes().mouse != MouseMode::Off);
+        if mouse_reporting {
+            let action = if pressed {
+                MouseAction::Press
+            } else {
+                MouseAction::Release
+            };
+            self.send_mouse_event(input_button, action);
+            return;
+        }
+        if input_button != MouseButton::Left {
+            return;
+        }
+        if pressed {
+            self.begin_selection_click();
+        } else {
+            self.finish_selection_click();
+        }
+    }
+
+    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        let mouse_reporting = self
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.screen().modes().mouse != MouseMode::Off);
+        if !mouse_reporting {
+            self.scroll_wheel(delta);
+            return;
+        }
+        let button = match delta {
+            MouseScrollDelta::LineDelta(_, y) => (y > 0.0)
+                .then_some(MouseButton::WheelUp)
+                .or_else(|| (y < 0.0).then_some(MouseButton::WheelDown)),
+            MouseScrollDelta::PixelDelta(position) => (position.y > 0.0)
+                .then_some(MouseButton::WheelUp)
+                .or_else(|| (position.y < 0.0).then_some(MouseButton::WheelDown)),
+        };
+        if let Some(button) = button {
+            self.send_mouse_event(button, MouseAction::Press);
+        }
+    }
+
+    fn handle_focus(&mut self, focused: bool) {
+        if !focused {
+            self.mouse_pressed = [false; 3];
+            self.selecting = false;
+            self.selection_dragged = false;
+        }
+        let mut bytes = Vec::new();
+        let report = self.terminal.as_ref().is_some_and(|terminal| {
+            au_input::encode_focus(focused, terminal.screen().modes(), &mut bytes)
+        });
+        if report {
+            self.write_raw_input(&bytes);
+        }
+    }
+
+    fn handle_redraw(&mut self) {
+        let started = Instant::now();
+        let presented =
+            if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &mut self.terminal) {
+                let modes = *terminal.screen().modes();
+                let cursor_visible = modes.cursor_visible && (!modes.cursor_blink || self.blink_on);
+                let presented = renderer.draw(terminal, cursor_visible);
+                if presented {
+                    terminal.clear_damage();
+                }
+                presented
+            } else {
+                false
+            };
+        if presented {
+            self.record_frame(started);
+        }
+    }
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -352,98 +869,23 @@ impl ApplicationHandler<UserEvent> for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(size.width, size.height);
-                }
-                self.sync_grid_size();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
+            WindowEvent::Resized(size) => self.handle_resize(size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.set_scale_factor(scale_factor);
-                }
-                self.sync_grid_size();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.handle_scale_factor(scale_factor);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } => self.send_key(&event),
-            WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = (position.x, position.y);
-                let button = self.held_button();
-                self.send_mouse_event(button, MouseAction::Motion);
+            WindowEvent::CursorMoved { position, .. } => self.handle_pointer_moved(position),
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer = (-1.0, -1.0);
+                self.update_hover();
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let Some(input_button) = input::mouse_button(button) else {
-                    return;
-                };
-                let pressed = state == winit::event::ElementState::Pressed;
-                let slot = match input_button {
-                    MouseButton::Left => Some(0),
-                    MouseButton::Middle => Some(1),
-                    MouseButton::Right => Some(2),
-                    _ => None,
-                };
-                if let Some(slot) = slot {
-                    self.mouse_pressed[slot] = pressed;
-                }
-                let action = if pressed {
-                    MouseAction::Press
-                } else {
-                    MouseAction::Release
-                };
-                self.send_mouse_event(input_button, action);
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let button = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y > 0.0)
-                        .then_some(MouseButton::WheelUp)
-                        .or_else(|| (y < 0.0).then_some(MouseButton::WheelDown)),
-                    MouseScrollDelta::PixelDelta(position) => (position.y > 0.0)
-                        .then_some(MouseButton::WheelUp)
-                        .or_else(|| (position.y < 0.0).then_some(MouseButton::WheelDown)),
-                };
-                if let Some(button) = button {
-                    self.send_mouse_event(button, MouseAction::Press);
-                }
-            }
-            WindowEvent::Focused(focused) => {
-                if !focused {
-                    self.mouse_pressed = [false; 3];
-                }
-                if let Some(terminal) = &self.terminal {
-                    let mut bytes = Vec::new();
-                    if au_input::encode_focus(focused, terminal.screen().modes(), &mut bytes) {
-                        self.write_input(&bytes);
-                    }
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                let started = Instant::now();
-                let presented = if let (Some(renderer), Some(terminal)) =
-                    (&mut self.renderer, &mut self.terminal)
-                {
-                    let modes = *terminal.screen().modes();
-                    let cursor_visible =
-                        modes.cursor_visible && (!modes.cursor_blink || self.blink_on);
-                    let presented = renderer.draw(terminal.screen(), cursor_visible);
-                    if presented {
-                        terminal.clear_damage();
-                    }
-                    presented
-                } else {
-                    false
-                };
-                if presented {
-                    self.record_frame(started);
-                }
-            }
+            WindowEvent::MouseInput { state, button, .. } => self.handle_mouse_input(state, button),
+            WindowEvent::MouseWheel { delta, .. } => self.handle_mouse_wheel(delta),
+            WindowEvent::Focused(focused) => self.handle_focus(focused),
+            WindowEvent::RedrawRequested => self.handle_redraw(),
             _ => {}
         }
     }

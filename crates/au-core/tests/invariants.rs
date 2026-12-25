@@ -46,4 +46,30 @@ proptest! {
 
         prop_assert!(terminal.scrollback().len() <= terminal.scrollback().limit());
     }
+
+    #[test]
+    fn selection_and_viewport_never_panic(
+        data in arbitrary_input(),
+        ops in proptest::collection::vec((0u8..3, 0u16..8, 0u16..40), 0..12),
+    ) {
+        let mut terminal = Terminal::new(20, 6, 50);
+        terminal.advance(&data);
+        terminal.scroll_view_up(5);
+        for (kind, row, col) in ops {
+            match kind {
+                0 => { terminal.selection_start(row, col); }
+                1 => { terminal.selection_word(row, col); }
+                _ => { terminal.selection_line(row, col); }
+            }
+            terminal.selection_extend(row, col);
+            let view = terminal.viewport();
+            let _ = view.cell(row, col);
+            let _ = view.selection_span(row);
+            let _ = view.hyperlink(row, col);
+            let _ = terminal.selection_text();
+        }
+        terminal.scroll_view_down(100);
+        terminal.clear_selection();
+        let _ = terminal.selection_text();
+    }
 }

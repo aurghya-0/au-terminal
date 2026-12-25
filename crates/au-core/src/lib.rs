@@ -7,13 +7,19 @@
 //! [`Terminal::responses`] back to the application.
 
 mod cell;
+mod clipboard;
 mod row;
 mod screen;
 mod scrollback;
+mod selection;
 mod terminal;
+mod view;
 
-pub use cell::{Attrs, Cell, Color, Pen, Underline};
+pub use cell::{Attrs, Cell, Color, Hyperlink, Link, Pen, Underline};
+pub use clipboard::{ClipboardRequest, ClipboardTarget, MAX_CLIPBOARD_BYTES};
 pub use row::Row;
 pub use screen::{Cursor, Damage, Modes, MouseMode, Screen};
 pub use scrollback::Scrollback;
+pub use selection::{Position, Selection, SelectionKind};
 pub use terminal::{DEFAULT_SCROLLBACK, Terminal};
+pub use view::Viewport;

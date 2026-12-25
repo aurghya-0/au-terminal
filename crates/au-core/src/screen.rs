@@ -108,7 +108,7 @@ impl Default for Modes {
 }
 
 /// Cursor state saved by `DECSC` and restored by `DECRC`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct SavedCursor {
     row: u16,
     col: u16,
@@ -238,6 +238,17 @@ impl Screen {
     /// Panics if the coordinates are outside the screen.
     pub fn cell(&self, row: u16, col: u16) -> &Cell {
         &self.cells[self.index(row, col)]
+    }
+
+    /// The cells of one row (used by viewports and selection).
+    pub(crate) fn row_cells(&self, row: u16) -> &[Cell] {
+        let range = self.row_range(row);
+        &self.cells[range]
+    }
+
+    /// Whether one row is soft-wrapped into the next.
+    pub(crate) fn row_wrapped(&self, row: u16) -> bool {
+        self.wrapped[usize::from(row)]
     }
 
     /// Current cursor position.
@@ -547,7 +558,7 @@ impl Screen {
         self.saved = SavedCursor {
             row: self.cursor.row,
             col: self.cursor.col,
-            pen: self.pen,
+            pen: self.pen.clone(),
             wrap_pending: self.wrap_pending,
         };
     }
@@ -556,7 +567,7 @@ impl Screen {
         let old_row = self.cursor.row;
         self.cursor.row = self.saved.row.min(self.rows - 1);
         self.cursor.col = self.saved.col.min(self.cols - 1);
-        self.pen = self.saved.pen;
+        self.pen = self.saved.pen.clone();
         self.wrap_pending = self.saved.wrap_pending;
         self.touch_cursor_move(old_row);
     }
@@ -668,12 +679,12 @@ impl Screen {
             self.clear_glyph_at(row, col + 1);
         }
         let index = self.index(row, col);
-        self.cells[index] = Cell::with_pen(text, self.pen);
+        self.cells[index] = Cell::with_pen(text, &self.pen);
         if width == 2 && col + 1 < self.cols {
             let tail = self.index(row, col + 1);
             self.cells[tail] = Cell {
                 wide_tail: true,
-                ..Cell::with_pen(" ", self.pen)
+                ..Cell::with_pen(" ", &self.pen)
             };
         }
 
@@ -779,19 +790,27 @@ impl Screen {
             // The cursor sat exactly on the cell that must become the tail:
             // clear it and widen the previous cell into a pair.
             self.clear_glyph_at(row, tail_col);
-            let (fg, bg, attrs) = {
+            let (fg, bg, attrs, link) = {
                 let lead = &mut self.cells[index];
                 let mut chars = joined.chars();
                 lead.ch = chars.next().unwrap_or(' ');
                 let rest = chars.as_str();
                 lead.extra = (!rest.is_empty()).then(|| Box::new(rest.to_string()));
                 lead.width = 2;
-                (lead.fg, lead.bg, lead.attrs)
+                (lead.fg, lead.bg, lead.attrs, lead.link.clone())
             };
             let tail = self.index(row, tail_col);
             self.cells[tail] = Cell {
                 wide_tail: true,
-                ..Cell::with_pen(" ", Pen { fg, bg, attrs })
+                ..Cell::with_pen(
+                    " ",
+                    &Pen {
+                        fg,
+                        bg,
+                        attrs,
+                        link,
+                    },
+                )
             };
             let next = tail_col + 1;
             if next >= self.cols {
@@ -1070,6 +1089,22 @@ impl Screen {
                     cell.bg.display(),
                     cell.attrs.display()
                 );
+            }
+        }
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let cell = self.cell(row, col);
+                let Some(link) = cell.hyperlink() else {
+                    continue;
+                };
+                match link.id() {
+                    Some(id) => {
+                        let _ = writeln!(out, "{row},{col}: link={} id={id}", link.uri());
+                    }
+                    None => {
+                        let _ = writeln!(out, "{row},{col}: link={}", link.uri());
+                    }
+                }
             }
         }
         out

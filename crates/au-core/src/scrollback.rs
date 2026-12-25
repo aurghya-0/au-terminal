@@ -20,15 +20,20 @@ impl Scrollback {
         }
     }
 
-    /// Appends one row, evicting the oldest when at capacity.
-    pub(crate) fn push(&mut self, row: Row) {
+    /// Appends one row, returning whether the oldest line was evicted when at
+    /// capacity.
+    pub(crate) fn push(&mut self, row: Row) -> bool {
         if self.limit == 0 {
-            return;
+            return false;
         }
-        if self.rows.len() == self.limit {
+        let evicted = if self.rows.len() == self.limit {
             self.rows.pop_front();
-        }
+            true
+        } else {
+            false
+        };
         self.rows.push_back(row);
+        evicted
     }
 
     /// Drops all history.

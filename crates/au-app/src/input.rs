@@ -4,6 +4,72 @@ use au_input::{Key, KeyModes, Modifiers, NamedKey};
 use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey as WinitNamed};
 
+/// Editing shortcut handled by the terminal itself (not sent to the PTY).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shortcut {
+    /// Copy the active selection to the clipboard (Ctrl+Shift+C / Cmd+C).
+    Copy,
+    /// Paste the clipboard into the PTY (Ctrl+Shift+V / Cmd+V).
+    Paste,
+}
+
+/// Viewport scrolling key handled by the terminal when mouse reporting is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewScroll {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+/// Recognizes terminal editing shortcuts before they reach `au-input`.
+pub(crate) fn shortcut(key: &WinitKey, state: ModifiersState) -> Option<Shortcut> {
+    if state.alt_key() {
+        return None;
+    }
+    let control = state.control_key();
+    let shift = state.shift_key();
+    let super_key = state.super_key();
+    let chord = (control && shift && !super_key) || (super_key && !control && !shift);
+    match key {
+        WinitKey::Character(text) if chord => {
+            if text.eq_ignore_ascii_case("c") {
+                Some(Shortcut::Copy)
+            } else if text.eq_ignore_ascii_case("v") {
+                Some(Shortcut::Paste)
+            } else {
+                None
+            }
+        }
+        WinitKey::Named(WinitNamed::Insert) if control && !shift => Some(Shortcut::Copy),
+        WinitKey::Named(WinitNamed::Insert) if shift && !control => Some(Shortcut::Paste),
+        _ => None,
+    }
+}
+
+/// Recognizes keys that scroll the scrollback view.
+///
+/// `PageUp`/`PageDown` scroll by a page; `Shift`+arrows scroll one line and
+/// `Shift+Home`/`Shift+End` jump to the top/bottom. Ctrl/Alt/Super combos are
+/// left to the application.
+pub(crate) fn scroll_shortcut(key: &WinitKey, state: ModifiersState) -> Option<ViewScroll> {
+    if state.control_key() || state.alt_key() || state.super_key() {
+        return None;
+    }
+    let shift = state.shift_key();
+    match key {
+        WinitKey::Named(WinitNamed::PageUp) => Some(ViewScroll::PageUp),
+        WinitKey::Named(WinitNamed::PageDown) => Some(ViewScroll::PageDown),
+        WinitKey::Named(WinitNamed::ArrowUp) if shift => Some(ViewScroll::LineUp),
+        WinitKey::Named(WinitNamed::ArrowDown) if shift => Some(ViewScroll::LineDown),
+        WinitKey::Named(WinitNamed::Home) if shift => Some(ViewScroll::Top),
+        WinitKey::Named(WinitNamed::End) if shift => Some(ViewScroll::Bottom),
+        _ => None,
+    }
+}
+
 /// Encodes a winit key event into terminal input bytes.
 pub(crate) fn encode_key(
     event: &KeyEvent,
@@ -83,9 +149,9 @@ pub(crate) fn mouse_button(button: MouseButton) -> Option<au_input::MouseButton>
 #[cfg(test)]
 mod tests {
     use au_input::NamedKey;
-    use winit::keyboard::NamedKey as WinitNamed;
+    use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey as WinitNamed};
 
-    use super::named_key;
+    use super::{Shortcut, ViewScroll, named_key, scroll_shortcut, shortcut};
 
     #[test]
     fn named_keys_map_including_space_and_function_keys() {
@@ -94,5 +160,84 @@ mod tests {
         assert_eq!(named_key(WinitNamed::F12), Some(NamedKey::Function(12)));
         assert_eq!(named_key(WinitNamed::ArrowUp), Some(NamedKey::ArrowUp));
         assert_eq!(named_key(WinitNamed::Shift), None);
+    }
+
+    #[test]
+    fn copy_and_paste_shortcuts() {
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let cmd = ModifiersState::SUPER;
+        let c = WinitKey::Character("C".into());
+        let v = WinitKey::Character("V".into());
+
+        assert_eq!(shortcut(&c, ctrl_shift), Some(Shortcut::Copy));
+        assert_eq!(shortcut(&v, ctrl_shift), Some(Shortcut::Paste));
+        assert_eq!(shortcut(&c, cmd), Some(Shortcut::Copy));
+        assert_eq!(shortcut(&v, cmd), Some(Shortcut::Paste));
+        assert_eq!(
+            shortcut(
+                &WinitKey::Named(WinitNamed::Insert),
+                ModifiersState::CONTROL
+            ),
+            Some(Shortcut::Copy)
+        );
+        assert_eq!(
+            shortcut(&WinitKey::Named(WinitNamed::Insert), ModifiersState::SHIFT),
+            Some(Shortcut::Paste)
+        );
+
+        // Ctrl+C is still SIGINT for the shell; plain letters are not shortcuts.
+        assert_eq!(shortcut(&c, ModifiersState::CONTROL), None);
+        assert_eq!(
+            shortcut(&WinitKey::Character("c".into()), ModifiersState::empty()),
+            None
+        );
+        assert_eq!(shortcut(&c, ctrl_shift | ModifiersState::ALT), None);
+    }
+
+    #[test]
+    fn scroll_shortcuts_use_pages_shift_arrows_and_shift_home_end() {
+        let shift = ModifiersState::SHIFT;
+        assert_eq!(
+            scroll_shortcut(
+                &WinitKey::Named(WinitNamed::PageUp),
+                ModifiersState::empty()
+            ),
+            Some(ViewScroll::PageUp)
+        );
+        assert_eq!(
+            scroll_shortcut(&WinitKey::Named(WinitNamed::PageDown), shift),
+            Some(ViewScroll::PageDown)
+        );
+        assert_eq!(
+            scroll_shortcut(&WinitKey::Named(WinitNamed::ArrowUp), shift),
+            Some(ViewScroll::LineUp)
+        );
+        assert_eq!(
+            scroll_shortcut(&WinitKey::Named(WinitNamed::ArrowDown), shift),
+            Some(ViewScroll::LineDown)
+        );
+        assert_eq!(
+            scroll_shortcut(&WinitKey::Named(WinitNamed::Home), shift),
+            Some(ViewScroll::Top)
+        );
+        assert_eq!(
+            scroll_shortcut(&WinitKey::Named(WinitNamed::End), shift),
+            Some(ViewScroll::Bottom)
+        );
+        // Unshifted arrows and Ctrl combos stay with the application.
+        assert_eq!(
+            scroll_shortcut(
+                &WinitKey::Named(WinitNamed::ArrowUp),
+                ModifiersState::empty()
+            ),
+            None
+        );
+        assert_eq!(
+            scroll_shortcut(
+                &WinitKey::Named(WinitNamed::PageUp),
+                ModifiersState::CONTROL
+            ),
+            None
+        );
     }
 }

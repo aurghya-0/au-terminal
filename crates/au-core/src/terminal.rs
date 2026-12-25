@@ -1,12 +1,20 @@
 //! The `Terminal`: VT parser plus primary/alternate screens and scrollback.
 
+use std::rc::Rc;
+
 use unicode_segmentation::UnicodeSegmentation;
 use vte::{Params, Perform};
 
-use crate::cell::{Cell, Color, Pen, Underline};
+use crate::cell::{Cell, Color, Hyperlink, Pen, Underline};
+use crate::clipboard::{
+    ClipboardRequest, ClipboardTarget, MAX_CLIPBOARD_BASE64, MAX_CLIPBOARD_BYTES, decode_base64,
+    encode_base64,
+};
 use crate::row::Row;
 use crate::screen::{MouseMode, Screen};
 use crate::scrollback::Scrollback;
+use crate::selection::{Selection, SelectionKind};
+use crate::view::Viewport;
 
 /// Default scrollback cap: 10k lines.
 pub const DEFAULT_SCROLLBACK: usize = 10_000;
@@ -14,6 +22,15 @@ pub const DEFAULT_SCROLLBACK: usize = 10_000;
 /// Printable bytes buffered before flushing complete grapheme clusters.
 /// Bounds the pending buffer for streams that never send a control byte.
 const MAX_PENDING_BYTES: usize = 256;
+
+/// Longest OSC 8 URI stored on cells; longer links close the current link.
+const MAX_HYPERLINK_URI: usize = 2048;
+
+/// Longest OSC 8 id parameter kept.
+const MAX_HYPERLINK_ID: usize = 256;
+
+/// Pending OSC 52 requests kept between frames; excess requests are dropped.
+const MAX_PENDING_CLIPBOARD_REQUESTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhichScreen {
@@ -35,6 +52,12 @@ pub struct Terminal {
     /// Printable text accumulated until it can be split into grapheme
     /// clusters and written to the active screen.
     pending: String,
+    /// Lines scrolled back from the live bottom of the primary screen.
+    scroll_offset: usize,
+    /// Active text selection in history coordinates.
+    selection: Option<Selection>,
+    /// OSC 52 clipboard operations waiting for the app to apply them.
+    clipboard_requests: Vec<ClipboardRequest>,
 }
 
 impl Terminal {
@@ -50,6 +73,9 @@ impl Terminal {
             cwd: None,
             responses: Vec::new(),
             pending: String::new(),
+            scroll_offset: 0,
+            selection: None,
+            clipboard_requests: Vec::new(),
         }
     }
 
@@ -58,6 +84,7 @@ impl Terminal {
     /// The parser must persist across calls (an escape sequence can be split
     /// between pty chunks), but it and the terminal state are both fields of
     /// `self`: take it out, drive it with `&mut self`, put it back.
+    /// New output snaps the scrollback view to the live bottom.
     pub fn advance(&mut self, bytes: &[u8]) {
         let mut parser = std::mem::replace(&mut self.parser, vte::Parser::new());
         parser.advance(self, bytes);
@@ -65,6 +92,9 @@ impl Terminal {
         // Show trailing printable text immediately; clusters split across
         // reads are rejoined by the screen's continuation handling.
         self.flush_pending();
+        if !bytes.is_empty() {
+            self.scroll_to_bottom();
+        }
     }
 
     /// Writes any buffered printable text, one grapheme cluster per cell.
@@ -117,6 +147,174 @@ impl Terminal {
         self.responses.clear();
     }
 
+    // ---- scrollback view -------------------------------------------------
+
+    /// Lines scrolled back from the live bottom (0 = live screen).
+    pub fn scroll_offset(&self) -> usize {
+        self.scroll_offset.min(self.max_scroll_offset())
+    }
+
+    /// The most lines the current screen can scroll back (0 on the alternate
+    /// screen, which has no history).
+    fn max_scroll_offset(&self) -> usize {
+        if self.active == WhichScreen::Primary {
+            self.scrollback.len()
+        } else {
+            0
+        }
+    }
+
+    fn set_scroll_offset(&mut self, offset: usize) -> bool {
+        let offset = offset.min(self.max_scroll_offset());
+        if offset == self.scroll_offset {
+            return false;
+        }
+        self.scroll_offset = offset;
+        self.active_mut().mark_damaged();
+        true
+    }
+
+    /// Scrolls the view up by `lines` (toward older history).
+    pub fn scroll_view_up(&mut self, lines: usize) -> bool {
+        let target = self.scroll_offset().saturating_add(lines);
+        self.set_scroll_offset(target)
+    }
+
+    /// Scrolls the view down by `lines` (back toward the live bottom).
+    pub fn scroll_view_down(&mut self, lines: usize) -> bool {
+        let target = self.scroll_offset().saturating_sub(lines);
+        self.set_scroll_offset(target)
+    }
+
+    /// Scrolls to the oldest available history line.
+    pub fn scroll_to_top(&mut self) -> bool {
+        self.set_scroll_offset(usize::MAX)
+    }
+
+    /// Snaps the view to the live bottom.
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        self.set_scroll_offset(0)
+    }
+
+    /// Whether the alternate screen is active.
+    pub fn is_alternate_screen(&self) -> bool {
+        self.active == WhichScreen::Alternate
+    }
+
+    /// A read-only snapshot of the visible rows (with scrollback offset,
+    /// selection highlighting and cursor visibility applied).
+    pub fn viewport(&self) -> Viewport<'_> {
+        Viewport::new(self)
+    }
+
+    // ---- selection -------------------------------------------------------
+
+    /// The active selection, if any.
+    pub fn selection(&self) -> Option<Selection> {
+        self.selection
+    }
+
+    fn set_selection(&mut self, selection: Option<Selection>) -> bool {
+        if self.selection == selection {
+            return false;
+        }
+        self.selection = selection;
+        self.active_mut().mark_damaged();
+        true
+    }
+
+    /// Starts a linear (drag) selection at visible cell `(row, col)`.
+    pub fn selection_start(&mut self, row: u16, col: u16) -> bool {
+        let Some(position) = self.viewport().history_position(row, col) else {
+            return false;
+        };
+        self.set_selection(Some(Selection::new(
+            position,
+            position,
+            SelectionKind::Linear,
+        )))
+    }
+
+    /// Selects the word under visible cell `(row, col)` (double click).
+    pub fn selection_word(&mut self, row: u16, col: u16) -> bool {
+        let Some(position) = self.viewport().history_position(row, col) else {
+            return false;
+        };
+        self.set_selection(Some(Selection::new(
+            position,
+            position,
+            SelectionKind::Word,
+        )))
+    }
+
+    /// Selects the whole line under visible cell `(row, col)` (triple click).
+    pub fn selection_line(&mut self, row: u16, col: u16) -> bool {
+        let Some(position) = self.viewport().history_position(row, col) else {
+            return false;
+        };
+        self.set_selection(Some(Selection::new(
+            position,
+            position,
+            SelectionKind::Line,
+        )))
+    }
+
+    /// Moves the selection head to visible cell `(row, col)`.
+    pub fn selection_extend(&mut self, row: u16, col: u16) -> bool {
+        let Some(position) = self.viewport().history_position(row, col) else {
+            return false;
+        };
+        let Some(mut selection) = self.selection else {
+            return false;
+        };
+        if !selection.set_head(position) {
+            return false;
+        }
+        self.set_selection(Some(selection))
+    }
+
+    /// Clears any active selection.
+    pub fn clear_selection(&mut self) -> bool {
+        self.set_selection(None)
+    }
+
+    /// Copies the selected cells as plain text (trailing spaces trimmed,
+    /// soft-wrapped rows joined without a newline).
+    pub fn selection_text(&self) -> Option<String> {
+        self.viewport().selection_text()
+    }
+
+    // ---- OSC 52 clipboard requests ---------------------------------------
+
+    /// Clipboard operations requested by applications since the last
+    /// [`Self::clear_clipboard_requests`].
+    pub fn clipboard_requests(&self) -> &[ClipboardRequest] {
+        &self.clipboard_requests
+    }
+
+    /// Drops pending clipboard requests once the app applied or denied them.
+    pub fn clear_clipboard_requests(&mut self) {
+        self.clipboard_requests.clear();
+    }
+
+    fn push_clipboard_request(&mut self, request: ClipboardRequest) {
+        if self.clipboard_requests.len() < MAX_PENDING_CLIPBOARD_REQUESTS {
+            self.clipboard_requests.push(request);
+        }
+    }
+
+    /// Queues an OSC 52 reply carrying `data` for `target` (used to answer
+    /// clipboard queries; the app still decides whether the policy allows it).
+    pub fn clipboard_response(&mut self, target: ClipboardTarget, data: &[u8]) {
+        self.responses.extend_from_slice(b"\x1b]52;");
+        self.responses
+            .push(u8::try_from(target.code()).unwrap_or(b'c'));
+        self.responses.push(b';');
+        self.responses
+            .extend_from_slice(encode_base64(data).as_bytes());
+        self.responses.extend_from_slice(b"\x1b\\");
+    }
+
     /// Resizes the terminal.
     ///
     /// The primary screen is reflowed: soft-wrapped lines are rewrapped to
@@ -127,8 +325,13 @@ impl Terminal {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        // Selection positions are tied to the old layout and reflow; clear it
+        // rather than guess where the selected cells moved.
+        self.selection = None;
         self.alternate.resize(cols, rows);
         self.reflow_primary(cols, rows);
+        let max_offset = self.max_scroll_offset();
+        self.scroll_offset = self.scroll_offset.min(max_offset);
     }
 
     /// Rewraps the primary screen and its scrollback around soft wraps.
@@ -191,7 +394,7 @@ impl Terminal {
             let excess = rewrapped.len() - screen_rows;
             let drained: Vec<Row> = rewrapped.drain(..excess).collect();
             for row in drained {
-                self.scrollback.push(row);
+                self.push_scrollback(row);
             }
             cursor_row = cursor_row.saturating_sub(excess);
         }
@@ -223,14 +426,29 @@ impl Terminal {
         if let Some(row) = scrolled
             && self.active == WhichScreen::Primary
         {
-            self.scrollback.push(row);
+            self.push_scrollback(row);
+        }
+    }
+
+    /// Pushes one scrollback line, keeping the selection aligned when the
+    /// oldest line is evicted.
+    fn push_scrollback(&mut self, row: Row) {
+        if !self.scrollback.push(row) {
+            return;
+        }
+        let keep = match &mut self.selection {
+            Some(selection) => selection.on_evict(1),
+            None => true,
+        };
+        if !keep {
+            self.selection = None;
         }
     }
 
     /// Copies terminal-global state (modes, pen) between screens.
     fn carry_state(from: &Screen, to: &mut Screen) {
         *to.modes_mut() = *from.modes();
-        *to.pen_mut() = *from.pen();
+        *to.pen_mut() = from.pen().clone();
     }
 
     fn enter_alternate(&mut self, clear: bool, save_cursor: bool) {
@@ -246,6 +464,8 @@ impl Terminal {
         }
         self.active = WhichScreen::Alternate;
         self.alternate.mark_damaged();
+        self.selection = None;
+        self.scroll_offset = 0;
     }
 
     fn leave_alternate(&mut self, restore_cursor: bool) {
@@ -255,6 +475,8 @@ impl Terminal {
         Self::carry_state(&self.alternate, &mut self.primary);
         self.active = WhichScreen::Primary;
         self.primary.mark_damaged();
+        self.selection = None;
+        self.scroll_offset = 0;
         if restore_cursor {
             self.primary.restore_cursor();
         }
@@ -279,6 +501,9 @@ impl Terminal {
         self.cwd = None;
         self.responses.clear();
         self.pending.clear();
+        self.scroll_offset = 0;
+        self.selection = None;
+        self.clipboard_requests.clear();
     }
 
     /// Fills the screen with `E` (`DECALN`), used by terminal tests.
@@ -300,11 +525,11 @@ impl Terminal {
         }
     }
 
-    /// Handles `SGR` (`CSI ... m`).
+    /// Handles `SGR` (`CSI ... m`). SGR never changes the active OSC 8 link.
     fn sgr(&mut self, params: &Params) {
         let pen = self.active_mut().pen_mut();
         if params.is_empty() {
-            *pen = Pen::default();
+            reset_pen(pen);
             return;
         }
         let groups: Vec<&[u16]> = params.iter().collect();
@@ -313,7 +538,7 @@ impl Terminal {
             let group = groups[index];
             let code = group.first().copied().unwrap_or(0);
             match code {
-                0 => *pen = Pen::default(),
+                0 => reset_pen(pen),
                 1 => pen.attrs.bold = true,
                 2 => pen.attrs.dim = true,
                 3 => pen.attrs.italic = true,
@@ -404,6 +629,27 @@ impl Terminal {
             modes.mouse = MouseMode::Off;
         }
     }
+}
+
+/// Resets SGR attributes, colors and underline style while keeping the
+/// active OSC 8 hyperlink (links are independent of SGR).
+fn reset_pen(pen: &mut Pen) {
+    let link = pen.link.take();
+    *pen = Pen::default();
+    pen.link = link;
+}
+
+/// Extracts the `id=` parameter from an OSC 8 parameter string, bounded in
+/// length; anything else in the parameter string is ignored.
+fn hyperlink_id(params: &[u8]) -> Option<String> {
+    if params.len() > 1024 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(params);
+    text.split(':').find_map(|part| {
+        let value = part.strip_prefix("id=")?;
+        (!value.is_empty() && value.len() <= MAX_HYPERLINK_ID).then(|| value.to_string())
+    })
 }
 
 /// Decodes the underline style from an `SGR 4` parameter group.
@@ -584,6 +830,8 @@ impl Perform for Terminal {
             'J' => {
                 if self.active_mut().erase_display(raw(0)) {
                     self.scrollback.clear();
+                    self.selection = None;
+                    self.scroll_offset = 0;
                 }
             }
             'K' => self.active_mut().erase_line(raw(0)),
@@ -665,6 +913,34 @@ impl Perform for Terminal {
                 // OSC 7 is `file://host/path`.
                 if let Some(uri) = rest.first() {
                     self.cwd = Some(String::from_utf8_lossy(uri).into_owned());
+                }
+            }
+            b"8" => {
+                // OSC 8 ; params ; URI: empty URI closes the current link.
+                let params = rest.first().copied().unwrap_or(b"");
+                let uri = rest.get(1..).unwrap_or(&[]).join(&b';');
+                if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI {
+                    self.active_mut().pen_mut().link = None;
+                    return;
+                }
+                let id = hyperlink_id(params);
+                let link = Rc::new(Hyperlink::new(
+                    String::from_utf8_lossy(&uri).into_owned(),
+                    id,
+                ));
+                self.active_mut().pen_mut().link = Some(link);
+            }
+            b"52" => {
+                if let Some(target) = rest.first().and_then(|pc| ClipboardTarget::from_param(pc)) {
+                    let payload = rest.get(1).copied().unwrap_or(b"");
+                    if payload == b"?" {
+                        self.push_clipboard_request(ClipboardRequest::Query { target });
+                    } else if payload.len() <= MAX_CLIPBOARD_BASE64
+                        && let Some(data) = decode_base64(payload)
+                        && data.len() <= MAX_CLIPBOARD_BYTES
+                    {
+                        self.push_clipboard_request(ClipboardRequest::Set { target, data });
+                    }
                 }
             }
             _ => {}

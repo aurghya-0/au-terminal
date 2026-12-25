@@ -1,6 +1,39 @@
 //! Cells, colors and character attributes.
 
+use std::rc::Rc;
+
 use unicode_width::UnicodeWidthStr;
+
+/// An OSC 8 hyperlink attached to a cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hyperlink {
+    uri: String,
+    id: Option<String>,
+}
+
+impl Hyperlink {
+    /// Creates a link from a URI and optional OSC 8 `id` parameter.
+    pub fn new(uri: impl Into<String>, id: Option<String>) -> Self {
+        Self {
+            uri: uri.into(),
+            id,
+        }
+    }
+
+    /// The link target (URI).
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// The optional `id=` parameter from OSC 8.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+}
+
+/// Shared hyperlink attached to a cell. Cells clone the reference, so a
+/// hyperlink costs one pointer per cell regardless of how many cells span it.
+pub type Link = Rc<Hyperlink>;
 
 /// Display width of a grapheme cluster in terminal columns, clamped to the
 /// cell model's 0, 1 or 2 columns.
@@ -105,12 +138,14 @@ impl Attrs {
     }
 }
 
-/// The current drawing style (SGR state).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The current drawing style (SGR state plus the active OSC 8 link).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pen {
     pub fg: Color,
     pub bg: Color,
     pub attrs: Attrs,
+    /// Current OSC 8 hyperlink, if any. Not reset by SGR.
+    pub link: Option<Link>,
 }
 
 /// One cell of the grid.
@@ -132,6 +167,8 @@ pub struct Cell {
     /// (which are folded into the preceding cell), 1 normally, 2 for wide
     /// characters and emoji sequences.
     pub width: u8,
+    /// OSC 8 hyperlink this cell belongs to, if any.
+    pub link: Option<Link>,
 }
 
 impl Default for Cell {
@@ -144,6 +181,7 @@ impl Default for Cell {
             wide_tail: false,
             extra: None,
             width: 1,
+            link: None,
         }
     }
 }
@@ -157,10 +195,16 @@ impl Cell {
             && self.fg == Color::Default
             && self.bg == Color::Default
             && self.attrs == Attrs::default()
+            && self.link.is_none()
+    }
+
+    /// The OSC 8 hyperlink attached to this cell, if any.
+    pub fn hyperlink(&self) -> Option<&Hyperlink> {
+        self.link.as_deref()
     }
 
     /// A cell holding one grapheme cluster with `pen`'s style.
-    pub(crate) fn with_pen(text: &str, pen: Pen) -> Self {
+    pub(crate) fn with_pen(text: &str, pen: &Pen) -> Self {
         let mut chars = text.chars();
         let ch = chars.next().unwrap_or(' ');
         let rest = chars.as_str();
@@ -173,6 +217,7 @@ impl Cell {
             wide_tail: false,
             extra,
             width: cluster_width(text),
+            link: pen.link.clone(),
         }
     }
 

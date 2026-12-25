@@ -28,6 +28,7 @@ au-text = { path = "crates/au-text" }
 
 # External crates (kept here so versions are pinned in one place)
 anyhow = "1"
+arboard = { version = "3", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
 cosmic-text = "0.19"
 crossbeam-channel = "0.5"

@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 
-use au_core::{Attrs, Cell, Color, Screen, Underline};
+use au_core::{Attrs, Cell, Color, Terminal, Underline, Viewport};
 use au_text::{DEFAULT_FONT_SIZE, FontSystem, Metrics, Style};
 use bytemuck::{Pod, Zeroable};
 
@@ -43,6 +43,8 @@ const MAX_SCALE_FACTOR: f64 = 8.0;
 const FOREGROUND: [f32; 4] = [0.85, 0.85, 0.85, 1.0];
 /// Default background: near black.
 const BACKGROUND: [f32; 4] = [0.09, 0.09, 0.09, 1.0];
+/// Selection overlay (sRGB with alpha, composited over the cell background).
+const SELECTION: [f32; 4] = [0.25, 0.45, 0.85, 0.45];
 
 /// The xterm 16-color palette.
 const BASIC_COLORS: [[f32; 4]; 16] = [
@@ -364,11 +366,11 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(width: u32, height: u32, screen: &Screen, metrics: Metrics) -> Self {
+    fn new(width: u32, height: u32, cols: u16, rows: u16, metrics: Metrics) -> Self {
         let cell_width = metrics.cell_width;
         let cell_height = metrics.cell_height;
-        let cols = visible_cell_count(width, cell_width, screen.cols());
-        let rows = visible_cell_count(height, cell_height, screen.rows());
+        let cols = visible_cell_count(width, cell_width, cols);
+        let rows = visible_cell_count(height, cell_height, rows);
         Self {
             width,
             height,
@@ -617,23 +619,24 @@ impl Renderer {
         // The next draw sees a different layout and rebuilds every row.
     }
 
-    /// Draws `screen` and presents one frame.
+    /// Draws the visible terminal viewport and presents one frame.
     ///
     /// `cursor_visible` is the effective cursor visibility for this frame
     /// (the screen's cursor mode combined with the blink phase). Only rows
-    /// reported by [`au_core::Screen::damage`], plus the rows the cursor
-    /// moved between or toggled on, are rebuilt; a layout change or full
-    /// damage rebuilds every row. Returns `true` if a frame was presented;
-    /// the caller can then clear the screen's damage.
-    pub fn draw(&mut self, screen: &Screen, cursor_visible: bool) -> bool {
+    /// reported by [`au_core::Viewport::damage`], plus the rows the cursor
+    /// moved between or toggled on, are rebuilt; a layout change, scrollback
+    /// scroll or full damage rebuilds every row. Returns `true` if a frame
+    /// was presented; the caller can then clear the screen's damage.
+    pub fn draw(&mut self, terminal: &Terminal, cursor_visible: bool) -> bool {
         let Some(frame) = self.acquire_frame() else {
             return false;
         };
-
+        let view = terminal.viewport();
         let layout = Layout::new(
             self.config.width,
             self.config.height,
-            screen,
+            view.cols(),
+            view.rows(),
             self.fonts.metrics(),
         );
         let layout_changed = self.layout != Some(layout);
@@ -644,8 +647,12 @@ impl Renderer {
             self.layout = Some(layout);
         }
 
-        let cursor = cursor_visible.then(|| (screen.cursor().row, screen.cursor().col));
-        self.update_rows(screen, layout, layout_changed, cursor);
+        let cursor = if cursor_visible {
+            view.cursor().map(|cursor| (cursor.row, cursor.col))
+        } else {
+            None
+        };
+        self.update_rows(&view, layout, layout_changed, cursor);
         self.mask_atlas.upload(&self.queue);
         self.color_atlas.upload(&self.queue);
 
@@ -742,23 +749,23 @@ impl Renderer {
     /// is evicted and all rows are rebuilt once with fresh allocations.
     fn update_rows(
         &mut self,
-        screen: &Screen,
+        view: &Viewport<'_>,
         layout: Layout,
         layout_changed: bool,
         cursor: Option<(u16, u16)>,
     ) {
-        let damage = screen.damage();
+        let damage = view.damage();
         let mut rebuild_all = layout_changed || damage.is_full();
         let mut evicted = false;
         loop {
             if rebuild_all {
                 for row in 0..layout.rows {
-                    self.rebuild_row(screen, cursor, row);
+                    self.rebuild_row(view, cursor, row);
                 }
             } else {
                 for row in damage.changed_rows() {
                     if row < layout.rows {
-                        self.rebuild_row(screen, cursor, row);
+                        self.rebuild_row(view, cursor, row);
                     }
                 }
                 // A blink or visibility toggle changes the cursor without
@@ -767,7 +774,7 @@ impl Renderer {
                 if cursor != self.last_cursor {
                     for (row, _) in self.last_cursor.into_iter().chain(cursor) {
                         if row < layout.rows && !damage.includes(row) {
-                            self.rebuild_row(screen, cursor, row);
+                            self.rebuild_row(view, cursor, row);
                         }
                     }
                 }
@@ -794,15 +801,16 @@ impl Renderer {
     ///
     /// `cursor` is the effective cursor position for this frame (`None` when
     /// hidden, e.g. during the off phase of a blink).
-    fn rebuild_row(&mut self, screen: &Screen, cursor: Option<(u16, u16)>, row: u16) {
+    fn rebuild_row(&mut self, view: &Viewport<'_>, cursor: Option<(u16, u16)>, row: u16) {
         let Some(layout) = self.layout else {
             return;
         };
         let cell_width = layout.cell_width();
         let cell_height = layout.cell_height();
         let baseline = layout.baseline();
-        let view = [layout.width as f32, layout.height as f32];
+        let view_size = [layout.width as f32, layout.height as f32];
         let srgb_target = self.srgb_target;
+        let selection_color = output_color(SELECTION, srgb_target);
         // Bit patterns, not float equality: palette colors must match exactly
         // to skip a redundant background quad over the clear color.
         let default_background = output_color(BACKGROUND, srgb_target).map(f32::to_bits);
@@ -810,9 +818,10 @@ impl Renderer {
         self.backgrounds.clear();
         self.glyphs.clear();
         self.color_glyphs.clear();
+        let selection = view.selection_span(row);
 
         for col in 0..layout.cols {
-            let cell = screen.cell(row, col);
+            let cell = view.cell(row, col);
             let (mut fg, mut bg) = (
                 color(cell.fg, FOREGROUND, srgb_target),
                 color(cell.bg, BACKGROUND, srgb_target),
@@ -833,7 +842,7 @@ impl Renderer {
             if bg.map(f32::to_bits) != default_background || is_cursor {
                 push_background(
                     &mut self.backgrounds,
-                    view,
+                    view_size,
                     x,
                     y,
                     cell_width,
@@ -841,10 +850,21 @@ impl Renderer {
                     bg,
                 );
             }
+            if selection.is_some_and(|(start, end)| col >= start && col <= end) {
+                push_background(
+                    &mut self.backgrounds,
+                    view_size,
+                    x,
+                    y,
+                    cell_width,
+                    cell_height,
+                    selection_color,
+                );
+            }
             push_decorations(
                 &mut self.backgrounds,
                 CellBox {
-                    view,
+                    view: view_size,
                     x,
                     y,
                     width: cell_width,
@@ -869,7 +889,7 @@ impl Renderer {
                 italic: cell.attrs.italic,
             };
             if let Some(glyph) = self.atlas_glyph(cell, style) {
-                let instance = glyph_instance(glyph, x, y, view, fg);
+                let instance = glyph_instance(glyph, x, y, view_size, fg);
                 if glyph.color {
                     self.color_glyphs.push(instance);
                 } else {
@@ -1473,19 +1493,21 @@ mod tests {
             cell_height: 20.0,
             baseline: 15.0,
         };
-        let base = Layout::new(800, 600, &screen, metrics);
+        let grid = (screen.cols(), screen.rows());
+        let base = Layout::new(800, 600, grid.0, grid.1, metrics);
         assert_eq!((base.cols, base.rows), (80, 24));
         // Identical inputs produce an equal layout (no row rebuild).
-        assert_eq!(base, Layout::new(800, 600, &screen, metrics));
+        assert_eq!(base, Layout::new(800, 600, grid.0, grid.1, metrics));
         // A narrower surface shrinks the grid.
-        let narrower = Layout::new(790, 600, &screen, metrics);
+        let narrower = Layout::new(790, 600, grid.0, grid.1, metrics);
         assert_ne!(base, narrower);
         assert_eq!((narrower.cols, narrower.rows), (79, 24));
         // A DPI-driven metric change invalidates the layout too.
         let scaled = Layout::new(
             800,
             600,
-            &screen,
+            grid.0,
+            grid.1,
             Metrics {
                 cell_width: 15.0,
                 cell_height: 30.0,
@@ -1496,13 +1518,14 @@ mod tests {
         assert_eq!((scaled.cols, scaled.rows), (53, 20));
         // The layout is clamped to the terminal grid, not the window.
         let tiny = Screen::new(4, 2);
-        let clamped = Layout::new(800, 600, &tiny, metrics);
+        let clamped = Layout::new(800, 600, tiny.cols(), tiny.rows(), metrics);
         assert_eq!((clamped.cols, clamped.rows), (4, 2));
         // The baseline is part of the layout: changing it rebuilds rows.
         let shifted = Layout::new(
             800,
             600,
-            &screen,
+            grid.0,
+            grid.1,
             Metrics {
                 baseline: 16.0,
                 ..metrics

@@ -8,12 +8,20 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 
 fn main() -> anyhow::Result<()> {
-    let trace = std::env::args().skip(1).any(|arg| arg == "--trace");
+    let mut trace = false;
+    let mut allow_osc52 = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--trace" => trace = true,
+            "--allow-osc52" => allow_osc52 = true,
+            _ => {}
+        }
+    }
     if trace {
         tracing::subscriber::set_global_default(TraceSubscriber)
             .expect("no other tracing subscriber is installed");
     }
-    au_app::run(au_app::Options { trace })?;
+    au_app::run(au_app::Options { trace, allow_osc52 })?;
     Ok(())
 }
 
