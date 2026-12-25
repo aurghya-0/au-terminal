@@ -13,7 +13,7 @@ server/terminal host and pass/fail notes per platform.
 
 | Platform | Last checked | Notes |
 |---|---|---|
-| Windows 11 ARM64 | 2026-12-25 (partial) | Core render, scrollback (`PageUp`, wheel, `Shift+End`), selection highlight/copy, paste, OSC 52 policies, OSC 8 rendering, M5 config/CLI/hot-reload, and focus reporting (1004 focus in/out + held-button release on focus loss) verified; remaining mouse-reporting matrix (drag/wheel/legacy), double/triple click, hover/Ctrl-click launch, IME, DPI moved monitors |
+| Windows 11 ARM64 | 2026-12-25 (partial) | Core render, scrollback (`PageUp`, wheel, `Shift+End`), selection highlight/copy, paste, OSC 52 policies, OSC 8 rendering, M5 config/CLI/hot-reload, focus reporting (1004 focus in/out + held-button release on focus loss), and keyboard-driven tabs/multiple windows (tab bar rendering, new/switch/close tab, independent tab output/scrollback preserved, new window, closing last tab/window) verified; remaining mouse-reporting matrix (drag/wheel/legacy), tab-bar click, double/triple click, hover/Ctrl-click launch, IME, DPI moved monitors |
 | Linux (X11 + Wayland) | Not yet run | CI compile/tests only so far |
 | macOS | Not yet run | CI compile/tests only so far |
 
@@ -40,6 +40,37 @@ server/terminal host and pass/fail notes per platform.
 - [ ] Resize the window: grid reflows, cursor stays visible, wide glyphs are
       not split, prompt remains usable. Move the window between monitors with
       different scaling (100%/125%/150%) and verify font/cell size follows.
+
+ ### Tabs and windows
+- [x] Tab bar occupies the top row and shows one segment per tab with its
+      index and title; the active segment is highlighted and clipped titles
+      do not overlap adjacent tabs; the window title follows the active tab.
+- [x] `Ctrl+Shift+T` / `Cmd+T` opens a new tab and switches to it; each tab
+      runs an independent shell session and typing in one does not affect the
+      other (verified on Windows with two PowerShell tabs).
+- [x] `Ctrl+Shift+W` / `Cmd+W` closes the active tab; another tab becomes
+      active with its screen and scrollback intact; closing the last tab
+      closes the window.
+- [x] `Ctrl+Tab` / `Ctrl+Shift+Tab` (also `Ctrl+PageDown`/`PageUp` and
+      `Cmd+Shift+]` / `[`) cycles tabs and wraps around.
+- [x] `Ctrl+Shift+N` / `Cmd+N` opens a second window with its own tab bar and
+      session; closing one window leaves the other running; closing the final
+      window exits and reaps all shells.
+- [ ] Click a tab segment to switch tabs; middle/right clicks and wheel over
+      the tab bar do not reach the terminal or panes; the pointer becomes a
+      hand over the tab bar.
+- [ ] Output and OSC title changes in a background tab keep draining, update
+      its tab label and are present when switching to it; an exited background
+      tab keeps its exit title and final output.
+- [ ] Resize the window or change font/DPI while multiple tabs exist, then
+      switch tabs: every tab (including hidden ones) has the same grid and pty
+      size and reflows correctly.
+- [ ] An OSC 52 `ask` prompt in one tab only captures keys while that tab is
+      active; switching away and back restores the prompt title; IME preedit
+      clears on tab switch.
+- [ ] With mouse reporting enabled, chrome clicks (tab bar) do not send
+      terminal mouse events; terminal drag-selection crossing into the tab
+      bar clamps to row 0.
 
 ### Configuration and hot reload
 - [x] Create/edit the config file (or edit a theme file referenced by

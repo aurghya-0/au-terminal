@@ -801,3 +801,84 @@ lost when winit stops delivering mouse events while unfocused.
   in/out and release-before-focus-out with a held button; Linux/macOS manual
   passes remain in `docs/DAILY-DRIVER.md` alongside the other manual mouse
   checks.
+
+---
+
+## 0018: Multi-window and per-tab sessions with a rendered tab bar
+
+**Date:** 2026-12-25 · **Milestone:** M6
+
+**Context:** The application had one `App` holding one window, renderer,
+terminal and pty session. Tabs and multiple windows require more than one live
+terminal while keeping the UI thread non-blocking, bounded pty channels,
+independent scrollback and prompts, and a clear owner for winit window events.
+
+**Decision:**
+- **Ownership split.** `App` keeps app-wide state (config, config watcher,
+  clipboard, overrides, trace counters and event-loop proxy) plus a
+  `HashMap<WindowId, WindowState>`. A `WindowState` owns its winit window,
+  `Renderer`, active tab index, cursor-blink phase, pointer/modifier/IME/
+  selection state and a non-empty `Vec<Tab>`. A `Tab` owns its
+  `au-core::Terminal`, shell `Session`, bounded output receiver, pending exit
+  status/title and OSC 52 prompt. Dropping a tab drops its receiver before its
+  session so a reader parked on a full bounded channel unblocks before the
+  pseudoconsole closes.
+- **Event routing and background tabs.** Every spawned session gets a
+  monotonically increasing `SessionId`; reader-thread callbacks send
+  `UserEvent::PtyOutput(id)`. Output events locate the owning window/tab and
+  drain only that tab into its terminal, so hidden tabs keep consuming output
+  and updating their titles. `about_to_wait` polls child exit for every tab;
+  each exit uses the existing close-session-then-drain-to-EOF ordering.
+- **Window/tab lifecycle.** Initial `resumed` creates one window only when none
+  exist. Shortcuts: `Ctrl+Shift+T`/`Cmd+T` new tab, `Ctrl+Shift+W`/`Cmd+W`
+  close active tab, `Ctrl+Shift+N`/`Cmd+N` new window, `Ctrl+Tab`/
+  `Ctrl+Shift+Tab` (also `Ctrl+PageDown`/`PageUp` and `Cmd+Shift+]`/`[`) cycle
+  tabs. Closing the last tab closes the window; closing the last window exits
+  the event loop. Resize, font and scale changes update every tab's terminal
+  and pty, not only the active one. Config hot reload applies appearance,
+  blink, Option-as-Meta and pending clipboard-prompt policy resolution to all
+  windows.
+- **Renderer tab bar.** `au-render` reserves the top cell row (`top_offset`)
+  for the tab bar, reducing the terminal grid by that row. `Renderer::set_tabs`
+  supplies titles and the active index; equal-width `tab_span` segments show
+  `index: title` with clipped grapheme-cluster titles, a selection-highlight
+  background and bold text for the active tab, on a faint inactive strip. The
+  tab bar has its own row instance buffer but shares the glyph atlases and
+  overflow-eviction/rebuild loop with terminal rows. `Renderer::tab_at` maps
+  pointer pixels over the bar to a tab index; `invalidate` forces a full
+  rebuild when the active tab changes. Pointer-to-cell conversions, IME
+  cursor rectangles and mouse reporting subtract the tab-bar height so chrome
+  is never treated as terminal content.
+- **Per-tab interaction state.** Selection and scrollback live in each
+  `Terminal`; switching tabs invalidates render caches and resets pointer/
+  drag/mouse state. IME preedit is window-level for the active tab and cleared
+  on switch/focus loss/prompt; IME candidate positioning includes the tab-bar
+  offset. OSC 52 `ask` prompts are stored on the originating tab and only
+  capture keys when that tab is active; the window title shows the prompt
+  while active and the tab label shows `clipboard?`. Background tabs retain
+  their exit title until selected.
+- **Tests and verification.** Renderer tests cover `tab_span`/`hit_tab`
+  partitioning and layout invalidation after reserving the tab row;
+  `au-app` tests cover shortcut recognition, tab-title precedence, tab cycle/
+  close index math and per-tab output drain/EOF. A live Windows pass verified
+  the rendered tab bar, new tab, previous-tab switching, independent command
+  output preserved across switch and close, new window, closing the last tab/
+  window and process exit. Tab-bar mouse clicks, background-output drain and
+  Linux/macOS passes remain in `docs/DAILY-DRIVER.md`.
+
+**Alternatives:** creating one event loop/App per window (rejected: winit's
+event loop must stay on the main thread and this would complicate shared
+config/clipboard/proxy ownership); a native/OS tab strip (rejected: not
+portable and would not participate in the glyph atlas); showing the tab bar
+only when more than one tab exists (rejected: adding a tab would change the
+grid size and resize every pty); storing tab labels in terminal cells
+(rejected: would leak UI state into `au-core`).
+
+**Consequences:** Every window now always loses one terminal row to the tab
+bar; tab widths are equal and titles clip rather than scrolling. Tab-bar
+left clicks switch tabs and other clicks/wheel over chrome are ignored. Focus
+reporting remains active-tab-only on window focus changes, and tab switching
+does not synthesize focus events. The UI thread still never waits on a pty:
+each tab drains only bounded queues via `try_recv`, and closing drops
+receivers before sessions. Multiple windows multiply per-tab scrollback and
+sessions by user action (not untrusted output), each individually bounded.

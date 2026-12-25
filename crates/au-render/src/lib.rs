@@ -237,6 +237,44 @@ fn upload_instances<T: Pod>(
     queue.write_buffer(buffer, 0, bytes);
 }
 
+/// Uploads the pending background and glyph instance lists into one row.
+fn upload_row_state(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    state: &mut RowInstances,
+    backgrounds: &[BackgroundInstance],
+    glyphs: &[GlyphInstance],
+    color_glyphs: &[GlyphInstance],
+) {
+    state.background_count = u32::try_from(backgrounds.len()).unwrap_or(u32::MAX);
+    upload_instances(
+        device,
+        queue,
+        &mut state.background_buffer,
+        &mut state.background_capacity,
+        backgrounds,
+        "backgrounds",
+    );
+    state.glyph_count = u32::try_from(glyphs.len()).unwrap_or(u32::MAX);
+    upload_instances(
+        device,
+        queue,
+        &mut state.glyph_buffer,
+        &mut state.glyph_capacity,
+        glyphs,
+        "glyphs",
+    );
+    state.color_count = u32::try_from(color_glyphs.len()).unwrap_or(u32::MAX);
+    upload_instances(
+        device,
+        queue,
+        &mut state.color_buffer,
+        &mut state.color_capacity,
+        color_glyphs,
+        "color glyphs",
+    );
+}
+
 /// A glyph placed in an atlas.
 #[derive(Clone, Copy, Debug)]
 struct AtlasGlyph {
@@ -430,6 +468,8 @@ struct Layout {
     height: u32,
     cols: u16,
     rows: u16,
+    /// Height reserved for the tab bar at the top of the window.
+    top_offset: u32,
     cell_width_bits: u32,
     cell_height_bits: u32,
     baseline_bits: u32,
@@ -439,13 +479,15 @@ impl Layout {
     fn new(width: u32, height: u32, cols: u16, rows: u16, metrics: Metrics) -> Self {
         let cell_width = metrics.cell_width;
         let cell_height = metrics.cell_height;
+        let top_offset = metrics.cell_height.ceil().max(1.0) as u32;
         let cols = visible_cell_count(width, cell_width, cols);
-        let rows = visible_cell_count(height, cell_height, rows);
+        let rows = visible_cell_count(height.saturating_sub(top_offset), cell_height, rows);
         Self {
             width,
             height,
             cols,
             rows,
+            top_offset,
             cell_width_bits: cell_width.to_bits(),
             cell_height_bits: cell_height.to_bits(),
             baseline_bits: metrics.baseline.to_bits(),
@@ -552,6 +594,14 @@ pub struct Renderer {
     preedit: Option<Preedit>,
     /// Cells laid out for the previous frame's overlay, sorted by position.
     preedit_cells: Vec<PreeditCell>,
+    /// Tab titles supplied by the application, in display order.
+    tabs: Vec<String>,
+    /// Index of the active tab in `tabs`.
+    active_tab: usize,
+    /// Whether the tab bar needs rebuilding on the next frame.
+    tabs_dirty: bool,
+    /// Instance buffers for the tab bar strip.
+    tab_bar: Option<RowInstances>,
 
     mask_atlas: Atlas,
     color_atlas: Atlas,
@@ -653,6 +703,10 @@ impl Renderer {
             last_cursor: None,
             preedit: None,
             preedit_cells: Vec::new(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            tabs_dirty: false,
+            tab_bar: None,
             mask_atlas,
             color_atlas,
             simple_glyphs: empty_glyph_cache(),
@@ -735,6 +789,25 @@ impl Renderer {
         true
     }
 
+    /// Replaces the tab bar titles and active tab index. Returns `true` when
+    /// the tab bar needs to be redrawn.
+    pub fn set_tabs(&mut self, titles: &[String], active: usize) -> bool {
+        if self.tabs == titles && self.active_tab == active {
+            return false;
+        }
+        self.tabs.clear();
+        self.tabs.extend_from_slice(titles);
+        self.active_tab = active;
+        self.tabs_dirty = true;
+        true
+    }
+
+    /// Drops cached row layouts so the next draw rebuilds every row. Used
+    /// when the displayed terminal changes (for example, on a tab switch).
+    pub fn invalidate(&mut self) {
+        self.invalidate_all_rows();
+    }
+
     /// Drops cached layouts and row instance lists so the next draw rebuilds
     /// every row.
     fn invalidate_all_rows(&mut self) {
@@ -762,7 +835,7 @@ impl Renderer {
         )
     }
 
-    /// Number of text columns and rows the window fits.
+    /// Number of text columns and rows the window fits below the tab bar.
     pub fn grid_size(&self) -> (u16, u16) {
         let (cell_width, cell_height) = self.cell_size();
         (
@@ -771,8 +844,35 @@ impl Renderer {
                 .max(1),
             u16::try_from(self.config.height / cell_height)
                 .unwrap_or(u16::MAX)
+                .saturating_sub(1)
                 .max(1),
         )
+    }
+
+    /// Height of the tab bar in physical pixels (one text row).
+    pub fn tab_bar_height(&self) -> u32 {
+        self.cell_size().1
+    }
+
+    /// Tab index under a point in physical window pixels, if the point is
+    /// inside the tab bar.
+    pub fn tab_at(&self, x: f64, y: f64) -> Option<usize> {
+        let count = self.tabs.len();
+        if count == 0 || !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return None;
+        }
+        let (cell_width, cell_height) = self.cell_size();
+        if y >= f64::from(cell_height) {
+            return None;
+        }
+        let cols = u16::try_from(self.config.width / cell_width)
+            .unwrap_or(u16::MAX)
+            .max(1);
+        let col = u16::try_from((x / f64::from(cell_width)).floor() as u32).ok()?;
+        if col >= cols {
+            return None;
+        }
+        hit_tab(cols, count, col)
     }
 
     /// Updates the surface for a new physical window size.
@@ -859,7 +959,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.background_pipeline);
-            for row in &self.rows {
+            for row in self.rows.iter().chain(self.tab_bar.iter()) {
                 if row.background_count == 0 {
                     continue;
                 }
@@ -868,7 +968,7 @@ impl Renderer {
             }
             pass.set_pipeline(&self.glyph_pipeline);
             pass.set_bind_group(0, &self.mask_atlas.bind_group, &[]);
-            for row in &self.rows {
+            for row in self.rows.iter().chain(self.tab_bar.iter()) {
                 if row.glyph_count == 0 {
                     continue;
                 }
@@ -877,7 +977,7 @@ impl Renderer {
             }
             pass.set_pipeline(&self.color_glyph_pipeline);
             pass.set_bind_group(0, &self.color_atlas.bind_group, &[]);
-            for row in &self.rows {
+            for row in self.rows.iter().chain(self.tab_bar.iter()) {
                 if row.color_count == 0 {
                     continue;
                 }
@@ -951,6 +1051,10 @@ impl Renderer {
         let mut rebuild_all = layout_changed || damage.is_full();
         let mut evicted = false;
         loop {
+            if rebuild_all || self.tabs_dirty {
+                self.rebuild_tab_bar();
+                self.tabs_dirty = false;
+            }
             if rebuild_all {
                 for row in 0..layout.rows {
                     self.rebuild_row(view, cursor, row);
@@ -1036,7 +1140,7 @@ impl Renderer {
                 fg = [fg[0] * 0.6, fg[1] * 0.6, fg[2] * 0.6, fg[3]];
             }
             let x = f32::from(col) * cell_width;
-            let y = f32::from(row) * cell_height;
+            let y = layout.top_offset as f32 + f32::from(row) * cell_height;
             let is_cursor = cursor == Some((row, col));
             if is_cursor {
                 std::mem::swap(&mut fg, &mut bg);
@@ -1113,35 +1217,131 @@ impl Renderer {
             .map(|index| self.preedit_cells[index].cell.clone())
     }
 
+    /// Rebuilds the tab bar strip from the supplied titles and active index.
+    ///
+    /// Tabs share the column span equally, each with its index and title
+    /// clipped to its segment. The active tab uses the selection highlight
+    /// and a bold label; inactive tabs sit on a faint foreground tint.
+    fn rebuild_tab_bar(&mut self) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        let view_size = [layout.width as f32, layout.height as f32];
+        let cell_width = layout.cell_width();
+        let bar_height = layout.top_offset as f32;
+        let srgb_target = self.srgb_target;
+        let foreground = output_color(self.palette.foreground, srgb_target);
+        let inactive = [foreground[0], foreground[1], foreground[2], 0.1];
+        let active = output_color(self.palette.selection, srgb_target);
+        let count = self.tabs.len();
+        let cols = layout.cols;
+
+        self.backgrounds.clear();
+        self.glyphs.clear();
+        self.color_glyphs.clear();
+        if count > 0 && cols > 0 && bar_height > 0.0 {
+            push_background(
+                &mut self.backgrounds,
+                view_size,
+                0.0,
+                0.0,
+                layout.width as f32,
+                bar_height,
+                inactive,
+            );
+            for index in 0..count {
+                let (start, end) = tab_span(cols, count, index);
+                if start >= end {
+                    continue;
+                }
+                let active_tab = index == self.active_tab;
+                let x = f32::from(start) * cell_width;
+                let width = f32::from(end - start) * cell_width;
+                if active_tab {
+                    push_background(
+                        &mut self.backgrounds,
+                        view_size,
+                        x,
+                        0.0,
+                        width,
+                        bar_height,
+                        active,
+                    );
+                }
+                let title = self.tabs[index].clone();
+                let label = if end - start >= 4 {
+                    format!(" {}: {title} ", index + 1)
+                } else {
+                    format!("{}:{title}", index + 1)
+                };
+                let style = Style {
+                    bold: active_tab,
+                    italic: false,
+                };
+                let mut col = start;
+                for cluster in label.graphemes(true) {
+                    let cells = cluster.width().clamp(1, 2);
+                    let cells = u16::try_from(cells).unwrap_or(1);
+                    if col.saturating_add(cells) > end {
+                        break;
+                    }
+                    let mut cell = Cell::default();
+                    let mut chars = cluster.chars();
+                    cell.ch = chars.next().unwrap_or(' ');
+                    let rest = chars.as_str();
+                    if !rest.is_empty() {
+                        cell.extra = Some(Box::new(rest.to_owned()));
+                    }
+                    cell.width = cells as u8;
+                    let x = f32::from(col) * cell_width;
+                    if let Some(glyph) = self.atlas_glyph(&cell, style) {
+                        let instance = glyph_instance(glyph, x, 0.0, view_size, foreground);
+                        if glyph.color {
+                            self.color_glyphs.push(instance);
+                        } else {
+                            self.glyphs.push(instance);
+                        }
+                    }
+                    col += cells;
+                }
+            }
+        }
+
+        if self.tab_bar.is_none() {
+            self.tab_bar = Some(RowInstances::new(&self.device, cols.max(1)));
+        }
+        let Self {
+            device,
+            queue,
+            tab_bar,
+            backgrounds,
+            glyphs,
+            color_glyphs,
+            ..
+        } = self;
+        if let Some(state) = tab_bar {
+            upload_row_state(device, queue, state, backgrounds, glyphs, color_glyphs);
+        }
+    }
+
     /// Uploads the pending instance lists into one row's buffers.
     fn upload_row(&mut self, row: u16) {
-        let state = &mut self.rows[usize::from(row)];
-        state.background_count = u32::try_from(self.backgrounds.len()).unwrap_or(u32::MAX);
-        upload_instances(
-            &self.device,
-            &self.queue,
-            &mut state.background_buffer,
-            &mut state.background_capacity,
-            &self.backgrounds,
-            "backgrounds",
-        );
-        state.glyph_count = u32::try_from(self.glyphs.len()).unwrap_or(u32::MAX);
-        upload_instances(
-            &self.device,
-            &self.queue,
-            &mut state.glyph_buffer,
-            &mut state.glyph_capacity,
-            &self.glyphs,
-            "glyphs",
-        );
-        state.color_count = u32::try_from(self.color_glyphs.len()).unwrap_or(u32::MAX);
-        upload_instances(
-            &self.device,
-            &self.queue,
-            &mut state.color_buffer,
-            &mut state.color_capacity,
-            &self.color_glyphs,
-            "color glyphs",
+        let Self {
+            device,
+            queue,
+            rows,
+            backgrounds,
+            glyphs,
+            color_glyphs,
+            ..
+        } = self;
+        upload_row_state(
+            device,
+            queue,
+            &mut rows[usize::from(row)],
+            backgrounds,
+            glyphs,
+            color_glyphs,
         );
     }
 
@@ -1592,6 +1792,36 @@ fn indexed(index: u8, palette: &[[f32; 4]; 16]) -> [f32; 4] {
     ]
 }
 
+/// Half-open column range `[start, end)` of one tab in the tab bar.
+///
+/// Tabs divide the visible columns equally; empty ranges occur when there
+/// are more tabs than columns and are skipped when drawing and hit-testing.
+fn tab_span(cols: u16, tabs: usize, index: usize) -> (u16, u16) {
+    if cols == 0 || tabs == 0 || index >= tabs {
+        return (0, 0);
+    }
+    let cols = u32::from(cols);
+    let tabs = u32::try_from(tabs).unwrap_or(u32::MAX);
+    let index = u32::try_from(index).unwrap_or(u32::MAX);
+    let start = (cols * index) / tabs;
+    let end = (cols * (index + 1)) / tabs;
+    (
+        u16::try_from(start).unwrap_or(u16::MAX),
+        u16::try_from(end).unwrap_or(u16::MAX),
+    )
+}
+
+/// Tab whose segment contains `col`, if any.
+fn hit_tab(cols: u16, tabs: usize, col: u16) -> Option<usize> {
+    if cols == 0 || tabs == 0 || col >= cols {
+        return None;
+    }
+    (0..tabs).find(|&index| {
+        let (start, end) = tab_span(cols, tabs, index);
+        col >= start && col < end
+    })
+}
+
 /// Pixel x to clip-space x.
 fn clip_x(x: f32, width: f32) -> f32 {
     x / width * 2.0 - 1.0
@@ -1681,8 +1911,9 @@ mod tests {
 
     use super::{
         ATLAS_SIZE, Attrs, BASIC_COLORS, CellBox, DEFAULT_FONT_SIZE, Layout, Palette, Preedit,
-        Shelf, Underline, clamp_scale, font_size_for, indexed, is_srgb_format, output_color,
-        preferred_format, push_decorations, srgb_to_linear, visible_cell_count,
+        Shelf, Underline, clamp_scale, font_size_for, hit_tab, indexed, is_srgb_format,
+        output_color, preferred_format, push_decorations, srgb_to_linear, tab_span,
+        visible_cell_count,
     };
 
     #[test]
@@ -1871,7 +2102,8 @@ mod tests {
             },
         );
         assert_ne!(base, scaled);
-        assert_eq!((scaled.cols, scaled.rows), (53, 20));
+        // One row is reserved for the tab bar: 600 - 30 = 570 / 30 = 19.
+        assert_eq!((scaled.cols, scaled.rows), (53, 19));
         // The layout is clamped to the terminal grid, not the window.
         let tiny = Screen::new(4, 2);
         let clamped = Layout::new(800, 600, tiny.cols(), tiny.rows(), metrics);
@@ -1889,6 +2121,25 @@ mod tests {
         );
         assert_ne!(base, shifted);
         assert_eq!(shifted.baseline(), 16.0);
+    }
+
+    #[test]
+    fn tab_spans_partition_columns_and_hit_test_segments() {
+        let cols = 10;
+        assert_eq!(tab_span(cols, 3, 0), (0, 3));
+        assert_eq!(tab_span(cols, 3, 1), (3, 6));
+        assert_eq!(tab_span(cols, 3, 2), (6, 10));
+        assert_eq!(tab_span(cols, 3, 3), (0, 0));
+        assert_eq!(hit_tab(cols, 3, 0), Some(0));
+        assert_eq!(hit_tab(cols, 3, 2), Some(0));
+        assert_eq!(hit_tab(cols, 3, 3), Some(1));
+        assert_eq!(hit_tab(cols, 3, 9), Some(2));
+        assert_eq!(hit_tab(cols, 0, 0), None);
+        assert_eq!(hit_tab(cols, 3, 10), None);
+        // More tabs than columns: empty segments are skipped, never hit.
+        assert_eq!(tab_span(2, 4, 0), (0, 0));
+        assert_eq!(hit_tab(2, 4, 0), Some(1));
+        assert_eq!(hit_tab(2, 4, 1), Some(3));
     }
 
     fn decoration_bounds(attrs: Attrs) -> (Vec<super::BackgroundInstance>, CellBox) {

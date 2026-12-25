@@ -142,7 +142,7 @@ All third-party dependencies must be **MIT / Apache-2.0 / BSD / ISC** licensed. 
 - Kitty keyboard protocol (`CSI u`) + `modifyOtherKeys`.
 - Synchronized output (`DECSET 2026`).
 - Shell integration (OSC 133 marks, OSC 7 cwd tracking, command status in UI).
-- Tabs, multiple windows, session scrollback per tab.
+- Tabs, multiple windows, session scrollback per tab (landed in M6).
 - Themes (bundled + custom), font/ligature configuration.
 - Hyperlink safety prompt before opening (basic hover pointer + `Ctrl`/`Cmd`+click launch with scheme allow-list landed in M4).
 - Accessibility basics (screen reader output is a stretch goal).
@@ -256,9 +256,9 @@ Three phases:
   (Windows/X11); macOS Option-as-Meta configured by
   `general.option_as_meta = "none" | "left" | "right" | "both"` and applied
   live. Manual CJK/dead-key pass remains in `docs/DAILY-DRIVER.md`.
-- ✅ Focus reporting: DECSET 1004 `ESC[I` / `ESC[O` wired through `au-app` focus handling; focus loss synthesizes releases for held mouse buttons before focus-out (respecting the active mouse mode and legacy/SGR encoding, rejecting scrollback-only rows) and clears drag/selection/multi-click/IME state. Tests in `au-core` (1004 toggle, alt-screen carry, RIS clear) and `au-app`; live Windows check verified focus in/out and held-button release on focus loss (via WSL pty probe); Linux/macOS manual pass remains in `docs/DAILY-DRIVER.md`.
+ - ✅ Focus reporting: DECSET 1004 `ESC[I` / `ESC[O` wired through `au-app` focus handling; focus loss synthesizes releases for held mouse buttons before focus-out (respecting the active mouse mode and legacy/SGR encoding, rejecting scrollback-only rows) and clears drag/selection/multi-click/IME state. Tests in `au-core` (1004 toggle, alt-screen carry, RIS clear) and `au-app`; live Windows check verified focus in/out and held-button release on focus loss (via WSL pty probe); Linux/macOS manual pass remains in `docs/DAILY-DRIVER.md`.
+- ✅ Tabs + multiple windows: `App` keeps app-wide config/clipboard and owns a `WindowState` per `WindowId`; each window owns a `Renderer`, active tab index and one or more `Tab`s. A tab bundles its own terminal, scrollback, shell session and bounded output receiver, pending exit status and OSC 52 prompt; pty output events carry a `SessionId` so background tabs keep draining while another tab is visible. Closing a tab drops its receiver before its session to unblock the reader; closing the last tab closes the window and the last window exits. The renderer reserves one text row for a tab bar with equal-width segments showing index/title, active highlight and bold label, clipped titles and shared atlas eviction; `Renderer::tab_at` maps clicks to tabs. Shortcuts: new/close tab, next/previous tab (keyboard cycle, page keys, macOS bracket chords), new window; clicking a tab switches. Resize/font/scale updates every tab and pty; IME overlay/candidate area and prompts are scoped to the active tab and cleared on switch/prompt. Unit tests cover tab geometry/hit testing, shortcut recognition, tab title precedence, index cycling/close, per-tab drain/EOF; live Windows pass verified tab bar rendering, new/switch/close tabs with preserved independent output, new window, closing the last tab/window and process exit. Tab-bar mouse click and Linux/macOS manual checks remain in `docs/DAILY-DRIVER.md`.
 - Wayland fractional scaling, X11 clipboard selection.
-- Tabs + multiple windows.
 - **Exit:** bug list from real usage on all three OSes burned down; no known crashes.
 
 ### M7 — Quality & distribution (v0.1 release)

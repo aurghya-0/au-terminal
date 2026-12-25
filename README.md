@@ -47,7 +47,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 | M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction via full reset, `--trace` frame timings; offscreen partial redraws deferred (full-frame replay measured at ~59 fps full-screen scroll) |
 | M4 — Interaction | Nearly done | `au-input` legacy key encoding, mouse reporting (1000/1002/1003, legacy + SGR), focus and bracketed-paste encoding; scrollback viewport (wheel/keys), selection (drag/double/triple click), copy/paste, OSC 8 hover/Ctrl-click and OSC 52 policy; remaining: manual daily-driver pass on Linux/macOS, kitty keyboard protocol later |
 | M5 — Configuration | Done | Validated `au-config` schema, per-OS paths, theme files, CLI flags (`--config`, `--shell`, `--working-dir`, `--log-level`, `--help`, `--version`) wired through app/renderer/PTY; hot reload of theme/font/OSC 52 policy/cursor blink/wheel lines |
-| M6 — Platform hardening + tabs | In progress | ConPTY edge cases done (alt-screen resize, exit codes/final output drain, redraw-storm backpressure with tests); IME preedit/commit, dead keys and macOS Option-as-Meta config implemented (CJK manual pass pending); focus reporting (1004) sends focus-in/out and releases held mouse buttons on focus loss; remaining Wayland scaling, X11 clipboard selection, tabs, multiple windows |
+| M6 — Platform hardening + tabs | In progress | ConPTY edge cases done (alt-screen resize, exit codes/final output drain, redraw-storm backpressure with tests); IME preedit/commit, dead keys and macOS Option-as-Meta config implemented (CJK manual pass pending); focus reporting (1004) sends focus-in/out and releases held mouse buttons on focus loss; tabs and multiple windows implemented (clickable tab bar, per-tab sessions/scrollback, keyboard shortcuts, event routing by session id; Windows keyboard/visual pass done); remaining Wayland fractional scaling, X11 clipboard selection |
 | M7 — Quality & distribution | Planned | `vttest`/`esctest`, fuzzing, benchmarks, release packaging |
 
 ## Features
@@ -78,7 +78,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 
 See [docs/VT-SUPPORT.md](docs/VT-SUPPORT.md) for the full sequence-by-sequence
 support matrix. Not yet implemented: kitty keyboard protocol, OSC 10/11 color
-queries, tabs/splits, image protocols.
+queries, splits, image protocols.
 
 ### Interaction (`au-app` + `au-input`)
 
@@ -99,6 +99,16 @@ queries, tabs/splits, image protocols.
 - OSC 52 clipboard: denied by default; configure `clipboard.osc52 =
   "allow"` / `"ask"` or pass `--allow-osc52` (payload capped at 256 KiB,
   bounded request queue).
+- Tabs and windows: a one-row tab bar above the terminal shows each tab's
+  index and title, with the active tab highlighted; clicking a tab switches
+  to it. `Ctrl+Shift+T` / `Cmd+T` opens a tab, `Ctrl+Shift+W` / `Cmd+W`
+  closes the active tab (closing the last tab closes the window), and
+  `Ctrl+Tab` / `Ctrl+Shift+Tab` (also `Ctrl+PageDown`/`PageUp`, or
+  `Cmd+Shift+]` / `[`) cycle tabs. `Ctrl+Shift+N` / `Cmd+N` opens a new
+  window; each window keeps its own tab bar, sizes and input state. Every tab
+  owns an independent shell session, terminal/scrollback and OSC 52 prompt;
+  background tabs keep draining output and update their labels/titles, and
+  closing the last window exits the event loop and reaps every session.
 - IME: composition is drawn inline at the cursor with an underline (the IME
   cursor range reversed, normal cursor hidden); committed text is sent as
   UTF-8 input, and the candidate window follows the cursor cell. Dead keys
@@ -116,9 +126,13 @@ queries, tabs/splits, image protocols.
   decorations and wide-character tail cells.
 - sRGB-to-linear conversion for sRGB swapchains; authored palette colors are
   specified in sRGB.
-- Row-level damage tracking: only rows changed since the last presented frame
-  are reshaped and re-uploaded; selection renders as a translucent background
-  overlay, and scrollback scrolling re-renders the visible history rows.
+ - Row-level damage tracking: only rows changed since the last presented frame
+   are reshaped and re-uploaded; selection renders as a translucent background
+   overlay, and scrollback scrolling re-renders the visible history rows.
+- One text row at the top is reserved for the tab bar: equal-width segments
+  show each tab's index and clipped title, the active segment uses the
+  selection highlight with bold text, and the bar shares the row/glyph atlas
+  and eviction path with terminal rows.
 - Full glyph cache eviction: when an atlas fills, both atlases reset and the
   frame rebuilds with fresh allocations (bounded memory, no permanent loss).
 - Scale-factor-driven font size, and a 530 ms cursor blink timer in `au-app`.
@@ -143,7 +157,7 @@ queries, tabs/splits, image protocols.
                                       |
           +---------------------------v----------------------------+
           |                        au-app                          |
-          |   winit event loop, window, input, PTY channel drain   |
+          |  winit event loop, windows/tabs, input, PTY drain      |
           |                                                        |
           |  keyboard -> encode -> Session::write_all -> PTY       |
           |                                                        |
@@ -159,10 +173,10 @@ queries, tabs/splits, image protocols.
 
 Data flow:
 
-1. A PTY reader thread drains shell output into a bounded channel and wakes the
-   event loop.
-2. The UI thread drains the channel into `au-core::Terminal`, which parses VT
-   sequences and updates the grid.
+1. Each tab has a PTY reader thread draining shell output into a bounded
+   channel and waking the event loop with that tab's session id.
+2. The UI thread drains the channel into that tab's `au-core::Terminal`,
+   which parses VT sequences and updates its grid (background tabs included).
 3. `au-render` reads a read-only `Screen` snapshot; only damaged rows are
    reshaped by `au-text` and re-uploaded to the GPU.
 4. Keyboard input is encoded and written back to the PTY.
@@ -187,7 +201,7 @@ terminal semantics; memory is bounded everywhere.
 | Path | Role |
 |---|---|
 | `crates/au` | Binary entry point: CLI/bootstrap; starts `au-app` |
-| `crates/au-app` | winit event loop, window lifecycle, PTY draining, key/scrollback/selection/clipboard/hyperlink handling, cursor blink, resize/scale sync |
+| `crates/au-app` | winit event loop, multi-window lifecycle, per-window tabs/tab bar, PTY routing/draining, input/scrollback/selection/clipboard/hyperlink/IME handling, cursor blink, resize/scale sync |
 | `crates/au-core` | Pure terminal state: parser, screens, scrollback, viewport, cells, modes, selection, OSC 8 links, OSC 52 requests, damage tracking |
 | `crates/au-pty` | PTY and child-process management: Unix and ConPTY backends, shell detection, reader threads |
 | `crates/au-render` | `wgpu` renderer: background/decoration/selection quads, glyph atlases, cursor, damage-driven row buffers |
@@ -221,8 +235,9 @@ cargo build --workspace
 cargo run -p au
 ```
 
-The binary opens a 960×640 window, starts the configured or auto-detected
-shell and runs an interactive session. Useful flags:
+The binary opens a 960×640 window with a one-row tab bar, starts the
+configured or auto-detected shell in the first tab and runs an interactive
+session. Useful flags:
 
 ```sh
 cargo run -p au -- --help                 # all flags and defaults

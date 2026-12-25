@@ -11,6 +11,17 @@ pub(crate) enum Shortcut {
     Copy,
     /// Paste the clipboard into the PTY (Ctrl+Shift+V / Cmd+V).
     Paste,
+    /// Open a new tab in this window (Ctrl+Shift+T / Cmd+T).
+    NewTab,
+    /// Close the active tab, closing the window if it was the last one
+    /// (Ctrl+Shift+W / Cmd+W).
+    CloseTab,
+    /// Open a new terminal window (Ctrl+Shift+N / Cmd+N).
+    NewWindow,
+    /// Focus the next tab (Ctrl+Tab / Ctrl+PageDown / Cmd+Shift+]).
+    NextTab,
+    /// Focus the previous tab (Ctrl+Shift+Tab / Ctrl+PageUp / Cmd+Shift+[).
+    PreviousTab,
 }
 
 /// Viewport scrolling key handled by the terminal when mouse reporting is off.
@@ -24,7 +35,8 @@ pub(crate) enum ViewScroll {
     Bottom,
 }
 
-/// Recognizes terminal editing shortcuts before they reach `au-input`.
+/// Recognizes terminal editing, tab and window shortcuts before they reach
+/// `au-input`.
 pub(crate) fn shortcut(key: &WinitKey, state: ModifiersState) -> Option<Shortcut> {
     if state.alt_key() {
         return None;
@@ -39,12 +51,37 @@ pub(crate) fn shortcut(key: &WinitKey, state: ModifiersState) -> Option<Shortcut
                 Some(Shortcut::Copy)
             } else if text.eq_ignore_ascii_case("v") {
                 Some(Shortcut::Paste)
+            } else if text.eq_ignore_ascii_case("t") {
+                Some(Shortcut::NewTab)
+            } else if text.eq_ignore_ascii_case("w") {
+                Some(Shortcut::CloseTab)
+            } else if text.eq_ignore_ascii_case("n") {
+                Some(Shortcut::NewWindow)
             } else {
                 None
             }
         }
+        WinitKey::Character(text)
+            if super_key && !control && shift && matches!(text.as_str(), "]" | "}") =>
+        {
+            Some(Shortcut::NextTab)
+        }
+        WinitKey::Character(text)
+            if super_key && !control && shift && matches!(text.as_str(), "[" | "{") =>
+        {
+            Some(Shortcut::PreviousTab)
+        }
         WinitKey::Named(WinitNamed::Insert) if control && !shift => Some(Shortcut::Copy),
         WinitKey::Named(WinitNamed::Insert) if shift && !control => Some(Shortcut::Paste),
+        WinitKey::Named(WinitNamed::Tab) if control && !super_key => {
+            if shift {
+                Some(Shortcut::PreviousTab)
+            } else {
+                Some(Shortcut::NextTab)
+            }
+        }
+        WinitKey::Named(WinitNamed::PageDown) if control && !super_key => Some(Shortcut::NextTab),
+        WinitKey::Named(WinitNamed::PageUp) if control && !super_key => Some(Shortcut::PreviousTab),
         _ => None,
     }
 }
@@ -206,6 +243,59 @@ mod tests {
             None
         );
         assert_eq!(shortcut(&c, ctrl_shift | ModifiersState::ALT), None);
+    }
+
+    #[test]
+    fn tab_and_window_shortcuts() {
+        let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let cmd = ModifiersState::SUPER;
+        let key = |text: &str| WinitKey::Character(text.into());
+
+        assert_eq!(shortcut(&key("t"), ctrl_shift), Some(Shortcut::NewTab));
+        assert_eq!(shortcut(&key("T"), cmd), Some(Shortcut::NewTab));
+        assert_eq!(shortcut(&key("w"), ctrl_shift), Some(Shortcut::CloseTab));
+        assert_eq!(shortcut(&key("W"), cmd), Some(Shortcut::CloseTab));
+        assert_eq!(shortcut(&key("n"), ctrl_shift), Some(Shortcut::NewWindow));
+        assert_eq!(shortcut(&key("N"), cmd), Some(Shortcut::NewWindow));
+        assert_eq!(
+            shortcut(&key("]"), cmd | ModifiersState::SHIFT),
+            Some(Shortcut::NextTab)
+        );
+        assert_eq!(
+            shortcut(&key("{"), cmd | ModifiersState::SHIFT),
+            Some(Shortcut::PreviousTab)
+        );
+        assert_eq!(
+            shortcut(&WinitKey::Named(WinitNamed::Tab), ModifiersState::CONTROL),
+            Some(Shortcut::NextTab)
+        );
+        assert_eq!(
+            shortcut(
+                &WinitKey::Named(WinitNamed::Tab),
+                ModifiersState::CONTROL | ModifiersState::SHIFT
+            ),
+            Some(Shortcut::PreviousTab)
+        );
+        assert_eq!(
+            shortcut(
+                &WinitKey::Named(WinitNamed::PageDown),
+                ModifiersState::CONTROL
+            ),
+            Some(Shortcut::NextTab)
+        );
+        assert_eq!(
+            shortcut(
+                &WinitKey::Named(WinitNamed::PageUp),
+                ModifiersState::CONTROL
+            ),
+            Some(Shortcut::PreviousTab)
+        );
+
+        // Plain keys stay with the shell.
+        assert_eq!(shortcut(&key("t"), ModifiersState::CONTROL), None);
+        assert_eq!(shortcut(&key("w"), ModifiersState::CONTROL), None);
+        assert_eq!(shortcut(&key("n"), ModifiersState::CONTROL), None);
+        assert_eq!(shortcut(&key("t"), ModifiersState::empty()), None);
     }
 
     #[test]
