@@ -10,6 +10,12 @@ Instructions for AI coding agents (and humans) working in **au-terminal**.
 A cross-platform terminal emulator in Rust for **Windows, Linux and macOS**.
 A Rust workspace of small crates with a **pure, headless terminal core** and platform code isolated at the edges.
 
+> **Plan update hook:** After every piece of work, update `plan.md` to match
+> reality — milestone status, scope, workspace layout and architecture notes.
+> A task is not done while `plan.md` still describes the finished work as
+> pending. If nothing in the plan changed, state that explicitly in the final
+> response.
+
 Local dev environment: Windows (ARM64), Rust stable installed with cross *targets* for macOS/Linux.
 Cross-*compilation* still needs linkers/SDKs you may not have locally — treat CI as the authority for other OSes.
 
@@ -125,7 +131,9 @@ au-core → nothing platform-specific
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass.
 - New behavior covered by tests (fixture for VT, unit test otherwise).
 - `docs/` updated when behavior or platform quirks change; interaction/OS-facing changes update `docs/DAILY-DRIVER.md` manual checks.
-- `plan.md` updated if scope or a decision changed (`docs/DECISIONS.md` for the rationale), and `agents.md` kept in sync with structure/test workflow changes.
+- `plan.md` updated after every piece of work (milestone status, scope,
+  layout or decisions), with rationale in `docs/DECISIONS.md`; `agents.md`
+  kept in sync with structure/test workflow changes.
 
 ## 12. Where to find things
 
