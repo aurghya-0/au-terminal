@@ -47,7 +47,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 | M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction via full reset, `--trace` frame timings; offscreen partial redraws deferred (full-frame replay measured at ~59 fps full-screen scroll) |
 | M4 — Interaction | Nearly done | `au-input` legacy key encoding, mouse reporting (1000/1002/1003, legacy + SGR), focus and bracketed-paste encoding; scrollback viewport (wheel/keys), selection (drag/double/triple click), copy/paste, OSC 8 hover/Ctrl-click and OSC 52 policy; remaining: manual daily-driver pass on Linux/macOS, kitty keyboard protocol later |
 | M5 — Configuration | Done | Validated `au-config` schema, per-OS paths, theme files, CLI flags (`--config`, `--shell`, `--working-dir`, `--log-level`, `--help`, `--version`) wired through app/renderer/PTY; hot reload of theme/font/OSC 52 policy/cursor blink/wheel lines |
-| M6 — Platform hardening + tabs | In progress | ConPTY edge cases done (alt-screen resize, exit codes/final output drain, redraw-storm backpressure with tests); IME preedit/commit, dead keys and macOS Option-as-Meta config implemented (CJK manual pass pending); focus reporting (1004) sends focus-in/out and releases held mouse buttons on focus loss; tabs and multiple windows implemented (clickable tab bar, per-tab sessions/scrollback, keyboard shortcuts, event routing by session id; Windows keyboard/visual pass done); remaining Wayland fractional scaling, X11 clipboard selection |
+| M6 — Platform hardening + tabs | In progress | ConPTY edge cases done (alt-screen resize, exit codes/final output drain, redraw-storm backpressure with tests); IME preedit/commit, dead keys and macOS Option-as-Meta config implemented (CJK manual pass pending); focus reporting (1004) sends focus-in/out and releases held mouse buttons on focus loss; tabs and multiple windows implemented (clickable tab bar, per-tab sessions/scrollback, keyboard shortcuts, event routing by session id; Windows keyboard/visual pass done); X11 clipboard selection implemented (arboard CLIPBOARD/PRIMARY routing for OSC 52 `c`/`p`/`s`, selection release copy-to-primary and middle-click paste when mouse reporting is off; Linux manual pass pending); remaining Wayland fractional scaling |
 | M7 — Quality & distribution | Planned | `vttest`/`esctest`, fuzzing, benchmarks, release packaging |
 
 ## Features
@@ -93,7 +93,8 @@ queries, splits, image protocols.
   triple-click (line), `Shift`+click to extend; highlighted via a translucent
   overlay. `Ctrl+Shift+C` / `Cmd+C` / `Ctrl+Insert` copies;
   `Ctrl+Shift+V` / `Cmd+V` / `Shift+Insert` pastes through the bracketed-paste
-  encoder.
+  encoder. On Linux/X11, releasing a selection publishes it to `PRIMARY`, and
+  middle-click pastes `PRIMARY` when mouse reporting is off.
 - OSC 8 hyperlinks: hover changes the pointer; `Ctrl`/`Cmd`+click opens
   `http`/`https`/`mailto` URIs through the OS handler (other schemes refused).
 - OSC 52 clipboard: denied by default; configure `clipboard.osc52 =

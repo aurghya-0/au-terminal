@@ -468,11 +468,15 @@ impl WindowState {
         }
     }
 
+    /// Whether the active application enabled mouse reporting.
+    pub(crate) fn mouse_reporting(&self) -> bool {
+        self.active_tab().terminal.screen().modes().mouse != MouseMode::Off
+    }
+
     /// Whether a scroll shortcut should scroll this window's viewport rather
     /// than go to the active application.
     pub(crate) fn scroll_view_active(&self) -> bool {
-        let terminal = &self.active_tab().terminal;
-        terminal.screen().modes().mouse == MouseMode::Off && !terminal.is_alternate_screen()
+        !self.mouse_reporting() && !self.active_tab().terminal.is_alternate_screen()
     }
 
     /// Applies a keyboard scroll action to the active tab's scrollback view.
@@ -806,8 +810,7 @@ impl WindowState {
         if let Some(slot) = slot {
             self.mouse_pressed[slot] = pressed;
         }
-        let mouse_reporting = self.active_tab().terminal.screen().modes().mouse != MouseMode::Off;
-        if mouse_reporting {
+        if self.mouse_reporting() {
             let action = if pressed {
                 MouseAction::Press
             } else {
@@ -831,8 +834,7 @@ impl WindowState {
         if self.tab_under_pointer().is_some() {
             return;
         }
-        let mouse_reporting = self.active_tab().terminal.screen().modes().mouse != MouseMode::Off;
-        if !mouse_reporting {
+        if !self.mouse_reporting() {
             self.scroll_wheel(delta, wheel_lines);
             return;
         }

@@ -209,8 +209,16 @@ server/terminal host and pass/fail notes per platform.
 ### Linux
 - [ ] Run once under X11 and once under Wayland (or XWayland) with fractional
       scaling; check text crispness and cell metrics.
-- [ ] Clipboard copy/paste via `arboard` on X11; under native Wayland note
-      whether clipboard works through XWayland (Wayland data-control is M6).
+- [ ] Clipboard and primary selection via `arboard` on X11; under native
+      Wayland note whether they work through XWayland (Wayland data-control
+      remains unimplemented).
+- [ ] X11 primary selection: selecting terminal text updates `PRIMARY`
+      (verify with `xclip -o -selection primary` or middle-click paste in
+      another X11 app); selecting in another X11 app and middle-clicking in
+      au pastes it with bracketed-paste handling when mode 2004 is active,
+      while mouse-reporting apps receive middle-click events instead. With
+      `clipboard.osc52 = "allow"`, OSC 52 `p`/`s` set and query `PRIMARY`
+      while `c` uses `CLIPBOARD`; `ask` still prompts for every target.
 - [ ] `xdg-open` opens OSC 8 links; missing `xdg-open` logs a warning.
 - [ ] Verify process cleanup after closing the window and after killing the
       app (no zombies/leaked children).

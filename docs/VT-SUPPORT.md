@@ -92,7 +92,7 @@ colon form `4:2` for double underline.
 | 0, 2 | Window title | supported (stored per terminal and applied to the window title; temporarily replaced by the OSC 52 `ask` prompt) |
 | 7 | Working directory | supported (stored raw as `file://…`) |
 | 8 | Hyperlinks | supported (per-cell link with URI and optional `id`; hover shows pointer, Ctrl/Cmd+click opens only `http`/`https`/`mailto`) |
-| 52 | Clipboard | supported with policy (`clipboard.osc52 = deny|allow|ask`, default deny; `--allow-osc52` forces allow); `ask` prompts via the window title (`y`/`Enter` allow, `n`/`Escape` deny); `c`/`p`/`s` map to the system clipboard, `?` queries answered, empty data clears; payload bounded (256 KiB decoded, 64 pending requests) |
+| 52 | Clipboard | supported with policy (`clipboard.osc52 = deny|allow|ask`, default deny; `--allow-osc52` forces allow); `ask` prompts via the window title (`y`/`Enter` allow, `n`/`Escape` deny); `c` maps to `CLIPBOARD`, `p`/`s` map to X11 `PRIMARY` (system clipboard fallback on other hosts), `q` unsupported; `?` queries answered, empty data clears; payload bounded (256 KiB decoded, 64 pending requests) |
 | 10, 11 | Foreground/background color query | unsupported |
 
 ## Printing
@@ -125,15 +125,18 @@ colon form `4:2` for double underline.
 | Selection | supported (drag linear; double-click whitespace-delimited word/URL; triple-click line; `Shift`+click extends; wide glyphs widen to include both halves; selected text trims trailing spaces and joins soft-wrapped rows) |
 | Copy | supported (`Ctrl+Shift+C`, `Ctrl+Insert`, `Cmd+C` on macOS; system clipboard via `arboard`) |
 | Paste | supported (`Ctrl+Shift+V`, `Shift+Insert`, `Cmd+V`; wrapped in bracketed paste markers when mode 2004 is set) |
+| Primary selection | supported on Linux/X11 (`PRIMARY` updated on selection release; middle-click pastes when mouse reporting is off; available via XWayland under Wayland) |
 | Hyperlinks (OSC 8) | hover shows the pointer cursor; `Ctrl`/`Cmd`+click opens allowed URIs in the OS handler (no confirmation prompt yet) |
 | Resize/alt-screen | clears the active selection; scrollback offset is clamped/cleared |
 
-Not yet: primary selection (X11/Wayland middle-click paste), mouse-reporting override modifier for
-local selection while an app has mouse mode enabled, kitty keyboard protocol.
+Not yet: native Wayland primary selection without XWayland, mouse-reporting
+override modifier for local selection while an app has mouse mode enabled,
+kitty keyboard protocol.
 
 ## Known gaps
 
 - `DECRQSS`, DCS payloads (currently consumed and ignored).
 - OSC 10/11 color queries.
-- Mouse-reporting override modifier for local selection, primary selection,
-  kitty keyboard protocol (see Interaction).
+- Mouse-reporting override modifier for local selection, native Wayland
+  primary selection without XWayland, kitty keyboard protocol (see
+  Interaction).

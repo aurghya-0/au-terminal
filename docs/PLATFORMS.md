@@ -98,17 +98,29 @@ high-level platform strategy.
   it as EOF (same as macOS does with its own error).
 - X11 vs Wayland differences (clipboard, fractional scaling) are handled at
   the `winit` level in `au-app`; test both.
-- `arboard` is built without its optional `wayland-data-control` feature and
-  `au-core` maps all OSC 52 targets to the system clipboard, so under native
-  Wayland clipboard support goes through XWayland/X11 for now and primary
-  selection is not mapped yet (M6 hardening).
+- `arboard` is built without its optional `wayland-data-control` feature, so
+  its Linux backend uses X11; under native Wayland clipboard and primary
+  support therefore go through XWayland, and fail safely when unavailable.
+- On X11, OSC 52 `c` and explicit copy/paste use `CLIPBOARD`; OSC 52 `p` and
+  `s` use `PRIMARY` (`s` defaults to primary because au has no xterm
+  `selectToClipboard` mode; secondary `q` is not implemented). Releasing a
+  left-button selection publishes non-empty selection text to `PRIMARY`.
+  Middle-click pastes `PRIMARY` with normal bracketed-paste handling only
+  when the active application has mouse reporting off; with reporting on it
+  is sent to the application, and clicks over chrome are ignored.
 
 ## Clipboard and hyperlinks (all OSes)
 
-- `arboard` opens the system clipboard lazily on first copy/paste/OSC 52
-  action. If no interactive clipboard is available (headless session, CI) the
-  failure is logged with `tracing::warn!` and the action becomes a no-op;
-  the app does not crash.
+- On X11, selecting text publishes it to `PRIMARY` on left-button release;
+  middle-click pastes `PRIMARY` when mouse reporting is off. Explicit
+  copy/paste shortcuts use `CLIPBOARD`. OSC 52 `c` targets `CLIPBOARD` and
+  `p`/`s` target `PRIMARY`; non-X11 hosts map every target to the system
+  clipboard.
+- `arboard` opens the system clipboard/primary selections lazily on first
+  copy/paste/OSC 52 action. If no interactive clipboard is available
+  (headless session, CI, or native Wayland without XWayland) the failure is
+  logged with `tracing::warn!` and the action becomes a no-op; the app does
+  not crash.
 - OSC 52 writes and queries are denied by default; allow them via `clipboard.osc52 = "allow"` (or `"ask"`) in the config, or `--allow-osc52`.
 - OSC 8 links open in the default handler only for `http`, `https` and
   `mailto`: `rundll32 url.dll,FileProtocolHandler` on Windows, `open` on

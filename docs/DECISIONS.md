@@ -882,3 +882,54 @@ does not synthesize focus events. The UI thread still never waits on a pty:
 each tab drains only bounded queues via `try_recv`, and closing drops
 receivers before sessions. Multiple windows multiply per-tab scrollback and
 sessions by user action (not untrusted output), each individually bounded.
+
+---
+
+## 0019: X11 primary selection and OSC 52 target routing
+
+**Date:** 2026-12-25 · **Milestone:** M6
+
+**Context:** arboard's Linux backend supports X11 selections, but au's
+clipboard adapter only used the default clipboard. Selecting text therefore
+did not populate `PRIMARY`, middle-click paste was unavailable, and OSC 52
+`p`/`s` silently targeted the clipboard. `au-core` stays pure and already
+parses those targets into `ClipboardTarget`.
+
+**Decision:**
+- `au-app::clipboard` exposes `ClipboardSelection::{Clipboard, Primary}`. On
+  Linux it uses arboard's `GetExtLinux`/`SetExtLinux` builders with
+  `LinuxClipboardKind::{Clipboard, Primary}`; other hosts keep their single
+  system clipboard and map `Primary`/`Select` to it. `PRIMARY_SELECTION` is a
+  build-time Linux capability flag; arboard remains built without
+  `wayland-data-control`, so native Wayland relies on XWayland/X11 and fails
+  safely when no X11 display is available.
+- OSC 52 set and query route `c` to `CLIPBOARD`; `p` and `s` map to X11
+  `PRIMARY` (au has no xterm `selectToClipboard` mode, so the configurable `s`
+  target defaults to primary). Secondary `q` remains unsupported. Policy
+  checks and `ask` prompts are unchanged and cover all targets.
+- On Linux, a left-button release that leaves a non-empty terminal selection
+  mirrors it to `PRIMARY`. A middle-button press pastes `PRIMARY` through the
+  normal bracketed-paste path only when mouse reporting is off, no drag is in
+  progress and the pointer is not over chrome; with reporting on it remains an
+  application mouse event. Explicit copy/paste shortcuts still use
+  `CLIPBOARD`.
+- Primary operations reuse the lazy `arboard::Clipboard` handle in `App`, so
+  selection ownership stays alive while the app runs; errors warn and behave
+  as empty/failed like clipboard operations.
+
+**Why:** Keeps X11 selection ownership at the app edge and reuses existing
+selection, paste and OSC 52 policy behavior without adding platform types to
+`au-core`.
+
+**Alternatives:** linking X11 selection APIs directly (rejected: duplicates
+arboard and adds platform dependencies); adding a config option for
+select-to-clipboard semantics (rejected: X11 conventions are predictable here
+and no config was requested); mapping `s` to `Secondary` (rejected: xterm's
+`q` is secondary while `s` is the configurable select target, defaulting to
+primary). Native Wayland data-control is deferred.
+
+**Tests and consequences:** Unit tests cover OSC 52 target routing for hosts
+with and without primary selection and the middle-click/selection-release
+gesture predicates; `cargo check --target x86_64-unknown-linux-gnu` verifies
+the arboard Linux APIs compile. Live X11/XWayland verification remains in
+`docs/DAILY-DRIVER.md`.

@@ -23,7 +23,7 @@ use au_pty::{
     spawn_reader_notifying,
 };
 use au_render::Renderer;
-use clipboard::Clipboard;
+use clipboard::{Clipboard, ClipboardSelection, PRIMARY_SELECTION, selection_for_target};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use window::{SessionId, Tab, WindowState, active_after_close, cycle_tab_index};
 use winit::application::ApplicationHandler;
@@ -401,12 +401,17 @@ impl App {
     ) {
         for request in requests {
             match request {
-                au_core::ClipboardRequest::Set { data, .. } => {
+                au_core::ClipboardRequest::Set { target, data } => {
                     let text = String::from_utf8_lossy(&data).into_owned();
-                    self.clipboard.set_text(&text);
+                    let selection = selection_for_target(target);
+                    self.clipboard.set_selection_text(selection, &text);
                 }
                 au_core::ClipboardRequest::Query { target } => {
-                    let text = self.clipboard.get_text().unwrap_or_default();
+                    let selection = selection_for_target(target);
+                    let text = self
+                        .clipboard
+                        .get_selection_text(selection)
+                        .unwrap_or_default();
                     if let Some(tab) = self
                         .windows
                         .get_mut(&window_id)
@@ -461,7 +466,12 @@ impl App {
     /// Sends clipboard text to the active tab's shell, wrapped in bracketed
     /// paste markers when the application enabled mode 2004.
     fn paste_clipboard(&mut self, window_id: WindowId) {
-        let Some(text) = self.clipboard.get_text() else {
+        self.paste_selection(window_id, ClipboardSelection::Clipboard);
+    }
+
+    /// Sends text from `selection` to the active tab's shell.
+    fn paste_selection(&mut self, window_id: WindowId, selection: ClipboardSelection) {
+        let Some(text) = self.clipboard.get_selection_text(selection) else {
             return;
         };
         if text.is_empty() {
@@ -476,6 +486,26 @@ impl App {
         au_input::encode_paste(&text, bracketed, &mut bytes);
         if let Some(ws) = self.windows.get_mut(&window_id) {
             ws.write_input(&bytes);
+        }
+    }
+
+    /// Mirrors the active selection into the X11 `PRIMARY` selection so
+    /// middle-click paste in other X11 apps (and in au) sees it.
+    fn update_primary_selection(&mut self, window_id: WindowId) {
+        if !PRIMARY_SELECTION {
+            return;
+        }
+        let Some(text) = self
+            .windows
+            .get(&window_id)
+            .and_then(|ws| ws.tabs.get(ws.active))
+            .and_then(|tab| tab.terminal.selection_text())
+        else {
+            return;
+        };
+        if !text.is_empty() {
+            self.clipboard
+                .set_selection_text(ClipboardSelection::Primary, &text);
         }
     }
 
@@ -546,6 +576,7 @@ impl App {
         };
         let tab_hit = ws.tab_under_pointer();
         let selecting = ws.is_selecting();
+        let mouse_reporting = ws.mouse_reporting();
         if state == ElementState::Pressed && button == MouseButton::Left {
             if let Some(index) = tab_hit {
                 self.switch_tab(window_id, index);
@@ -554,8 +585,22 @@ impl App {
         } else if tab_hit.is_some() && !selecting {
             return;
         }
+        if should_paste_primary_on_middle_click(
+            PRIMARY_SELECTION,
+            mouse_reporting,
+            selecting,
+            button,
+            state,
+        ) {
+            self.paste_selection(window_id, ClipboardSelection::Primary);
+            return;
+        }
         if let Some(ws) = self.windows.get_mut(&window_id) {
             ws.handle_mouse_input(state, button);
+        }
+        if should_update_primary_on_left_release(PRIMARY_SELECTION, mouse_reporting, button, state)
+        {
+            self.update_primary_selection(window_id);
         }
     }
 
@@ -822,6 +867,36 @@ fn apply_option_as_meta(window: &Window, mode: OptionAsMeta) {
 #[cfg(not(target_os = "macos"))]
 fn apply_option_as_meta(_window: &Window, _mode: OptionAsMeta) {}
 
+/// Whether a middle-button press should paste the X11 `PRIMARY` selection
+/// instead of reaching the terminal application.
+fn should_paste_primary_on_middle_click(
+    primary_supported: bool,
+    mouse_reporting: bool,
+    selecting: bool,
+    button: MouseButton,
+    state: ElementState,
+) -> bool {
+    primary_supported
+        && !mouse_reporting
+        && !selecting
+        && button == MouseButton::Middle
+        && state == ElementState::Pressed
+}
+
+/// Whether a left-button release should publish the terminal selection to
+/// the X11 `PRIMARY` selection.
+fn should_update_primary_on_left_release(
+    primary_supported: bool,
+    mouse_reporting: bool,
+    button: MouseButton,
+    state: ElementState,
+) -> bool {
+    primary_supported
+        && !mouse_reporting
+        && button == MouseButton::Left
+        && state == ElementState::Released
+}
+
 /// Window title shown after the shell exits and its output drained.
 fn shell_exit_title(status: ExitStatus) -> String {
     match status.code() {
@@ -892,11 +967,91 @@ mod tests {
     use au_core::Terminal;
     use winit::keyboard::ModifiersState;
 
+    use winit::event::{ElementState, MouseButton};
+
     use crate::window::{focus_report_bytes, live_screen_cell};
 
     use super::{
         ExitStatus, Overrides, default_shell, renderer_config, shell_command, shell_exit_title,
+        should_paste_primary_on_middle_click, should_update_primary_on_left_release,
     };
+
+    #[test]
+    fn primary_selection_gestures_respect_platform_and_mouse_reporting() {
+        assert!(should_paste_primary_on_middle_click(
+            true,
+            false,
+            false,
+            MouseButton::Middle,
+            ElementState::Pressed
+        ));
+        assert!(!should_paste_primary_on_middle_click(
+            false,
+            false,
+            false,
+            MouseButton::Middle,
+            ElementState::Pressed
+        ));
+        assert!(!should_paste_primary_on_middle_click(
+            true,
+            true,
+            false,
+            MouseButton::Middle,
+            ElementState::Pressed
+        ));
+        assert!(!should_paste_primary_on_middle_click(
+            true,
+            false,
+            true,
+            MouseButton::Middle,
+            ElementState::Pressed
+        ));
+        assert!(!should_paste_primary_on_middle_click(
+            true,
+            false,
+            false,
+            MouseButton::Left,
+            ElementState::Pressed
+        ));
+        assert!(!should_paste_primary_on_middle_click(
+            true,
+            false,
+            false,
+            MouseButton::Middle,
+            ElementState::Released
+        ));
+
+        assert!(should_update_primary_on_left_release(
+            true,
+            false,
+            MouseButton::Left,
+            ElementState::Released
+        ));
+        assert!(!should_update_primary_on_left_release(
+            false,
+            false,
+            MouseButton::Left,
+            ElementState::Released
+        ));
+        assert!(!should_update_primary_on_left_release(
+            true,
+            true,
+            MouseButton::Left,
+            ElementState::Released
+        ));
+        assert!(!should_update_primary_on_left_release(
+            true,
+            false,
+            MouseButton::Middle,
+            ElementState::Released
+        ));
+        assert!(!should_update_primary_on_left_release(
+            true,
+            false,
+            MouseButton::Left,
+            ElementState::Pressed
+        ));
+    }
 
     #[test]
     fn shell_command_uses_configured_shell_args_and_directory() {
