@@ -35,6 +35,7 @@ cosmic-text = "0.19"
 crossbeam-channel = "0.5"
 fontdb = { version = "0.23", default-features = false }
 notify = "9"
+png = "0.18"
 nix = { version = "0.32", default-features = false, features = ["process", "signal", "term"] }
 pollster = "1"
 serde = { version = "1", features = ["derive"] }

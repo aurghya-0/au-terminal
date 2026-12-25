@@ -37,6 +37,10 @@ server/terminal host and pass/fail notes per platform.
       intact); no clipped descenders/underlines.
 - [ ] Emitting OSC 0/2 updates the window title; shell exit replaces it with
       an exit status title.
+- [ ] The window/taskbar icon shows the gold `au` tile from
+      `assets/icon-256.png` on Windows/X11 and after opening additional
+      windows; Wayland and macOS bundle/desktop icons are verified with M7
+      packaging.
 - [ ] Resize the window: grid reflows, cursor stays visible, wide glyphs are
       not split, prompt remains usable. Move the window between monitors with
       different scaling (100%/125%/150%) and verify font/cell size follows.

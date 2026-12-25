@@ -94,6 +94,16 @@ high-level platform strategy.
   `wp_fractional_scale_v1` fall back to winit's integer buffer scale and
   compositor scaling, which is functional but can look slightly softer.
 
+### Window icon
+
+- `au-app` embeds `assets/icon-256.png` at compile time, decodes it once to
+  256×256 RGBA and passes `winit::window::Icon` to every new window. Windows
+  also sets it as the large taskbar icon; X11 sets `_NET_WM_ICON`. Wayland has
+  no client-provided window icon and macOS window icons come from the app
+  bundle, so those platforms ignore this runtime icon and receive desktop/
+  bundle icons during M7 packaging. The executable file icon on Windows is
+  likewise a packaging resource (M7).
+
 ### Console details
 
 - ConPTY reflows on resize and redraws heavily; expect redundant output in the

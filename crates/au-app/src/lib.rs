@@ -7,6 +7,7 @@
 //! event loop.
 
 mod clipboard;
+mod icon;
 mod input;
 mod open;
 mod window;
@@ -30,7 +31,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{ImePurpose, Window, WindowId};
+use winit::window::{Icon, ImePurpose, Window, WindowId};
 
 /// Events sent from pty reader threads and the config watcher into winit.
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +103,8 @@ pub enum RunError {
 struct App {
     windows: HashMap<WindowId, WindowState>,
     next_session_id: u64,
+    /// Embedded titlebar/taskbar icon shared by all windows.
+    icon: Option<Icon>,
     /// Lazy system clipboard handle for copy/paste and allowed OSC 52.
     clipboard: Clipboard,
     /// Resolved configuration (shell, scrollback, font, colors, clipboard).
@@ -139,6 +142,7 @@ impl App {
         let mut app = Self {
             windows: HashMap::new(),
             next_session_id: 0,
+            icon: icon::window_icon(),
             clipboard: Clipboard::new(),
             config,
             config_path,
@@ -260,9 +264,12 @@ impl App {
 
     /// Creates one window with its first tab and inserts it into the app.
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<WindowId, RunError> {
-        let attributes = Window::default_attributes()
-            .with_title("au")
-            .with_inner_size(LogicalSize::new(960.0, 640.0));
+        let attributes = icon::apply_to_window(
+            Window::default_attributes()
+                .with_title("au")
+                .with_inner_size(LogicalSize::new(960.0, 640.0)),
+            self.icon.as_ref(),
+        );
         let window = Arc::new(event_loop.create_window(attributes)?);
         window.set_ime_allowed(true);
         window.set_ime_purpose(ImePurpose::Terminal);

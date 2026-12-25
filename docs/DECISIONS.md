@@ -983,3 +983,45 @@ sizes at 1.25/1.5/1.75 and clamp/fraction preservation; layout tests cover
 scaled metrics and invalidation. Live Wayland/Wayland-XWayland visual checks
 (125/150/175%, pointer/IME alignment, output changes) remain in
 `docs/DAILY-DRIVER.md`.
+
+---
+
+## 0021: Embed the app icon and attach it to windows
+
+**Date:** 2026-12-25 · **Milestone:** M6
+
+**Context:** `assets/` holds the logo source (`icon.svg`) and a 256×256 PNG
+export (`icon-256.png`), but windows were created without an icon, so titlebars
+and taskbars used the platform default. Winit accepts raw RGBA through
+`window::Icon`; it has no SVG or PNG loader of its own.
+
+**Decision:**
+- Add the pure-Rust `png` crate (MIT OR Apache-2.0, already in the image-rs
+  ecosystem) to `au-app` and embed `assets/icon-256.png` with
+  `include_bytes!`, keeping the asset as the single source of truth and
+  avoiding runtime file lookups or install-path assumptions.
+- Decode the PNG once per `App` into 8-bit RGBA (`ALPHA | STRIP_16`
+  transformations, validating color type/depth and byte count). Failures log
+  a `tracing::warn!` and leave `icon` as `None` so startup never fails because
+  of an icon.
+- Apply `with_window_icon` to every window created by `create_window`; on
+  Windows also apply `WindowAttributesExtWindows::with_taskbar_icon` with the
+  same icon so the large taskbar icon matches the small titlebar icon. X11
+  uses the window icon; Wayland ignores client window icons and macOS derives
+  the Dock icon from the bundle.
+
+**Why:** Runtime window icons are a winit-level feature and need no
+platform-specific code beyond the existing `#[cfg(target_os = "windows")]`
+adapter in `au-app`. `icon-256.png` already exists and fits the existing
+dependencies/license policy.
+
+**Alternatives:** adding the heavier `image` crate (rejected: only PNG
+decoding is needed); pre-decoding to a raw RGBA source file (rejected:
+duplicates the asset and breaks when the icon is updated); loading from disk
+at runtime (rejected: fragile when installed/relocated); handling SVG at
+runtime (rejected: winit needs RGBA and a full SVG renderer is unjustified).
+
+**Tests and consequences:** Unit tests decode the embedded PNG and verify
+256×256 RGBA output, transparent corners, opaque center and rejection of
+invalid bytes. Executable `.ico`, `.icns` and `.desktop` icon installation
+remain M7 packaging work; live icon checks are in `docs/DAILY-DRIVER.md`.
