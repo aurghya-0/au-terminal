@@ -1998,13 +1998,18 @@ mod tests {
     #[test]
     fn scale_factor_scales_font_size() {
         assert_eq!(font_size_for(DEFAULT_FONT_SIZE, 1.0), DEFAULT_FONT_SIZE);
+        assert_eq!(font_size_for(DEFAULT_FONT_SIZE, 1.25), 20.0);
+        assert_eq!(font_size_for(DEFAULT_FONT_SIZE, 1.5), 24.0);
+        assert_eq!(font_size_for(DEFAULT_FONT_SIZE, 1.75), 28.0);
         assert!(font_size_for(DEFAULT_FONT_SIZE, 2.0) > DEFAULT_FONT_SIZE);
-        assert!(font_size_for(DEFAULT_FONT_SIZE, 1.5) > DEFAULT_FONT_SIZE);
         assert!(font_size_for(24.0, 1.0) > font_size_for(16.0, 1.0));
         assert_eq!(font_size_for(0.0, 1.0), 1.0);
         assert_eq!(clamp_scale(f64::NAN), 1.0);
         assert_eq!(clamp_scale(0.0), 0.25);
         assert_eq!(clamp_scale(100.0), 8.0);
+        assert_eq!(clamp_scale(1.25), 1.25);
+        assert_eq!(clamp_scale(1.5), 1.5);
+        assert_eq!(clamp_scale(1.75), 1.75);
     }
 
     #[test]

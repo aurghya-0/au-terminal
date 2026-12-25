@@ -207,8 +207,11 @@ server/terminal host and pass/fail notes per platform.
       when launched from a terminal or IDE.
 
 ### Linux
-- [ ] Run once under X11 and once under Wayland (or XWayland) with fractional
-      scaling; check text crispness and cell metrics.
+- [ ] Run once under X11 and once under Wayland/XWayland; on Wayland test
+      fractional scaling at 125%, 150% and 175%: text is crisp, cell metrics
+      stay aligned, pointer cells and the IME cursor rectangle match, and
+      resizing or moving between outputs reflows without stale glyphs or a
+      mismatched intermediate PTY size.
 - [ ] Clipboard and primary selection via `arboard` on X11; under native
       Wayland note whether they work through XWayland (Wayland data-control
       remains unimplemented).

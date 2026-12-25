@@ -748,8 +748,19 @@ impl WindowState {
         self.update_ime_cursor_area();
     }
 
-    /// Handles a window resize by reconfiguring the surface and every tab.
-    pub(crate) fn handle_resize(&mut self, size: PhysicalSize<u32>) {
+    /// Applies a scale factor to the renderer, invalidating the cached IME
+    /// cursor rectangle when the effective scale changed (winit converts it
+    /// from physical to logical coordinates using the current scale).
+    fn apply_scale_factor(&mut self, scale_factor: f64) {
+        if self.renderer.set_scale_factor(scale_factor) {
+            self.ime_cursor_area = None;
+        }
+    }
+
+    /// Updates the surface for `size` and reflows every tab. Called from both
+    /// resize and scale events since platforms may deliver them in either
+    /// order (or only one of them).
+    fn apply_surface_size(&mut self, size: PhysicalSize<u32>) {
         self.renderer.resize(size.width, size.height);
         self.sync_grid_size();
         self.reset_pointer_state();
@@ -757,13 +768,23 @@ impl WindowState {
         self.request_redraw();
     }
 
-    /// Handles a window scale-factor change by re-measuring the font.
+    /// Handles a window resize by reconciling the current scale factor with
+    /// the window, reconfiguring the surface and reflowing every tab.
+    pub(crate) fn handle_resize(&mut self, size: PhysicalSize<u32>) {
+        let scale_factor = self.window.scale_factor();
+        self.apply_scale_factor(scale_factor);
+        self.apply_surface_size(size);
+    }
+
+    /// Handles a window scale-factor change by re-measuring the font and
+    /// syncing the surface using the window's current physical size. Wayland
+    /// fractional scaling can deliver the scale event separately from the
+    /// physical resize, so syncing immediately avoids a stale intermediate
+    /// grid/PTY size.
     pub(crate) fn handle_scale_factor(&mut self, scale_factor: f64) {
-        self.renderer.set_scale_factor(scale_factor);
-        self.sync_grid_size();
-        self.reset_pointer_state();
-        self.update_hover();
-        self.request_redraw();
+        self.apply_scale_factor(scale_factor);
+        let size = self.window.inner_size();
+        self.apply_surface_size(size);
     }
 
     /// Drops in-progress drag/click state after the grid moved or changed.

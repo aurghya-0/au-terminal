@@ -81,6 +81,18 @@ high-level platform strategy.
 - Dragging the window between monitors with different scaling resets the
   atlas shelf (glyphs are re-rasterized at the new size); stale atlas texels
   are never referenced again.
+- Wayland fractional scaling: winit negotiates `wp_fractional_scale_v1` (when
+  the compositor offers it), reports fractional `scale_factor()` values, sets
+  the `wp_viewport` destination and returns physical `inner_size()`. The
+  renderer sizes the swapchain from those physical pixels and multiplies the
+  base font size by the fractional factor (for example 20 px at 125%, 24 px at
+  150% and 28 px at 175%). `au-app` reconciles scale and physical size in
+  both `ScaleFactorChanged` and `Resized` (platforms may deliver them in
+  either order or only one), reflows every tab/PTY once after the final grid
+  size is known, and clears the cached IME cursor rectangle so winit
+  recomputes its logical position with the new scale. Compositors without
+  `wp_fractional_scale_v1` fall back to winit's integer buffer scale and
+  compositor scaling, which is functional but can look slightly softer.
 
 ### Console details
 
@@ -97,7 +109,10 @@ high-level platform strategy.
 - Pty master reads return `EIO` after the slave side closes; `au-pty` treats
   it as EOF (same as macOS does with its own error).
 - X11 vs Wayland differences (clipboard, fractional scaling) are handled at
-  the `winit` level in `au-app`; test both.
+  the `winit` level in `au-app`; test both. Under fractional Wayland scaling,
+  `au-app` consumes winit's fractional scale factor and physical size in both
+  scale and resize events; verify crisp text, aligned cells/pointer/IME cursor
+  and a single final grid/PTY reflow.
 - `arboard` is built without its optional `wayland-data-control` feature, so
   its Linux backend uses X11; under native Wayland clipboard and primary
   support therefore go through XWayland, and fail safely when unavailable.

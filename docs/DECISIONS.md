@@ -933,3 +933,53 @@ with and without primary selection and the middle-click/selection-release
 gesture predicates; `cargo check --target x86_64-unknown-linux-gnu` verifies
 the arboard Linux APIs compile. Live X11/XWayland verification remains in
 `docs/DAILY-DRIVER.md`.
+
+---
+
+## 0020: Fractional scale synchronization for Wayland
+
+**Date:** 2026-12-25 · **Milestone:** M6
+
+**Context:** Winit's Wayland backend negotiates `wp_fractional_scale_v1` and
+`wp_viewport` and reports fractional scale factors plus physical
+`inner_size()`. Fractional scales (125%, 150%, 175%) are common on Wayland
+laptops, and scale/resize events can arrive separately. The renderer already
+multiplied the base font size by an `f64` scale factor, but `au-app` only
+re-measured the font on `ScaleFactorChanged`, relied on a later `Resized` for
+the surface, could reflow PTYs with a stale intermediate grid, and kept a
+cached physical IME cursor rectangle across scale changes.
+
+**Decision:**
+- Keep text rendered at physical resolution: font size is
+  `base_font_size * scale_factor` (clamped to `0.25..=8.0`), with fractional
+  factors such as 1.25/1.5/1.75 producing 20/24/28 px from the 16 px default.
+  Winit owns the Wayland viewport destination; the wgpu surface is configured
+  from the physical window size.
+- `WindowState` reconciles scale and surface size from both events:
+  `handle_resize` reads the window's current scale factor, and
+  `handle_scale_factor` reads the window's current physical `inner_size()`.
+  Both apply the scale, resize the surface, sync all tabs/PTYs once, and
+  request a redraw. Identical repeat events are cheap no-ops in
+  `Renderer::resize`/`set_scale_factor`/`sync_grid_size`.
+- When the effective scale changes, `Renderer::set_scale_factor` re-measures
+  the font, evicts glyph atlases/caches and invalidates row layouts; `au-app`
+  additionally clears its cached IME cursor rectangle so winit recomputes the
+  logical cursor area with the new scale. Pointer hit testing, tab geometry
+  and cell sizing continue to use physical pixels.
+
+**Why:** Winit already handles the Wayland protocol objects, so the app only
+needs to treat fractional scale factors as first-class physical-pixel scales
+and reconcile both event paths before reflowing. This keeps text sharp and
+prevents stale intermediate grids or IME positions during scale changes.
+
+**Alternatives:** rendering at an integer scale and letting the compositor
+upscale (rejected: blurry text); overriding winit's suggested physical size
+through `InnerSizeWriter` (rejected: winit's rounded logical size matches the
+viewport destination); adding a direct `wp_viewporter` implementation
+(rejected: duplicates winit's Wayland integration).
+
+**Tests and consequences:** Renderer unit tests check exact fractional font
+sizes at 1.25/1.5/1.75 and clamp/fraction preservation; layout tests cover
+scaled metrics and invalidation. Live Wayland/Wayland-XWayland visual checks
+(125/150/175%, pointer/IME alignment, output changes) remain in
+`docs/DAILY-DRIVER.md`.
