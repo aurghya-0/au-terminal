@@ -1,8 +1,18 @@
 //! Filesystem watching for config hot reload.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+/// Quiet period after the last relevant event before invoking `on_change`.
+///
+/// Editors commonly truncate a file and then write its contents in a separate
+/// step; waiting briefly lets the reload observe the settled file instead of a
+/// transient empty or half-written save.
+const QUIET_PERIOD: Duration = Duration::from_millis(60);
 
 /// Errors from setting up config file watches.
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +29,9 @@ pub enum WatchError {
         #[source]
         source: notify::Error,
     },
+    /// The debounce thread could not be started.
+    #[error("could not start config watcher thread: {0}")]
+    Thread(#[source] std::io::Error),
 }
 
 /// Keeps config hot-reload filesystem watches alive.
@@ -26,6 +39,7 @@ pub enum WatchError {
 /// Dropping the watcher stops all notifications.
 pub struct ConfigWatcher {
     _watcher: RecommendedWatcher,
+    _debounce: JoinHandle<()>,
 }
 
 /// Watches `config_path` and optional `theme_path` for changes and invokes
@@ -54,6 +68,7 @@ pub fn watch(
     let config_root = nearest_existing_dir(&config_path);
     let theme_root = theme_path.as_deref().map(nearest_existing_dir);
 
+    let (event_tx, event_rx) = mpsc::channel::<()>();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
         if let Ok(event) = result
             && is_relevant(
@@ -64,10 +79,26 @@ pub fn watch(
                 theme_parent_exists,
             )
         {
-            on_change();
+            let _ = event_tx.send(());
         }
     })
     .map_err(WatchError::Create)?;
+
+    let debounce = thread::Builder::new()
+        .name("au-config-watch".to_owned())
+        .spawn(move || {
+            while event_rx.recv().is_ok() {
+                loop {
+                    match event_rx.recv_timeout(QUIET_PERIOD) {
+                        Ok(()) => {}
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                on_change();
+            }
+        })
+        .map_err(WatchError::Thread)?;
 
     let mut roots = vec![config_root];
     if let Some(theme_root) = theme_root
@@ -80,7 +111,10 @@ pub fn watch(
             .watch(&root, RecursiveMode::NonRecursive)
             .map_err(|source| WatchError::Watch { path: root, source })?;
     }
-    Ok(ConfigWatcher { _watcher: watcher })
+    Ok(ConfigWatcher {
+        _watcher: watcher,
+        _debounce: debounce,
+    })
 }
 
 /// Directory containing `file`, or `.` for a bare file name.
@@ -232,6 +266,29 @@ mod tests {
         .unwrap();
         std::fs::write(dir.0.join("unrelated.txt"), "hello").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
+    }
+
+    #[test]
+    fn waits_for_rapid_writes_to_settle_before_notifying() {
+        let dir = TempDir::new();
+        let config_path = dir.0.join("config.toml");
+        std::fs::write(&config_path, "initial = true\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let path = config_path.clone();
+        let _watcher = watch(&config_path, None, move || {
+            let contents = std::fs::read_to_string(&path).unwrap_or_default();
+            let _ = tx.send(contents);
+        })
+        .unwrap();
+        // Simulate an editor truncating the file and writing the new contents
+        // a few milliseconds later.
+        std::fs::write(&config_path, "").unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        std::fs::write(&config_path, "settled = true\n").unwrap();
+        let observed = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rapid writes should notify");
+        assert_eq!(observed, "settled = true\n");
     }
 
     #[test]

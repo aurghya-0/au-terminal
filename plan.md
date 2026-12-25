@@ -231,11 +231,13 @@ Three phases:
   (shell, args, working dir); OSC 52 policy `allow`/`deny`/`ask`; cursor blink
   and wheel-scroll settings.
 - ✅ **Phase 3 — Hot reload, docs & polish:** `notify` watcher on the config
-  and theme file directories with coalesced bounded signalling into the event
-  loop; theme/font/OSC 52 policy/cursor blink/wheel lines apply live, while
-  shell/working directory/scrollback take effect on next launch; docs and ADRs
-  updated (`README.md`, `docs/VT-SUPPORT.md`, `docs/PLATFORMS.md`,
-  `docs/DAILY-DRIVER.md`, `docs/DECISIONS.md`).
+  and theme file directories with quiet-period debouncing and coalesced
+  bounded signalling into the event loop; theme/font/OSC 52 policy/cursor
+  blink/wheel lines apply live, while shell/working directory/scrollback take
+  effect on next launch; docs and ADRs updated (`README.md`,
+  `docs/VT-SUPPORT.md`, `docs/PLATFORMS.md`, `docs/DAILY-DRIVER.md`,
+  `docs/DECISIONS.md`). Windows config/hot-reload manual pass recorded
+  2026-12-25; Linux/macOS manual passes remain pending.
 - **Exit:** every documented configurable behavior can be set in TOML or via
   the CLI without rebuilding; startup and reload config errors are friendly
   and non-fatal. Fixed constants (960×640 initial window, 500 ms multi-click

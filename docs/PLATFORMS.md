@@ -99,7 +99,10 @@ high-level platform strategy.
   does not exist yet, the nearest existing ancestor is watched and the watch
   is re-armed after every reload so a newly created directory is followed.
 - Watch events are coalesced through a capacity-1 bounded channel into the
-  winit event loop; reloads happen on the UI thread.
+  winit event loop; reloads happen on the UI thread. `au-config` also
+  debounces callbacks for a short quiet period (60 ms) so an editor that
+  truncates a file before writing its new contents does not expose a
+  transient empty or half-written save to the reload.
 - Theme/font/policy/cursor blink/wheel lines apply live. Invalid or partial
   saves log a warning and keep the last good config (startup errors fall back
   to defaults instead); fixing the file applies on the next save. Deleting

@@ -600,10 +600,15 @@ invalid saves non-fatal.
   the app knows both files to watch. Watchers are re-armed after every reload
   attempt, so a newly created config directory or a changed `theme` path is
   picked up.
-- `au-app` receives watcher callbacks from notify's background thread through
-  a capacity-1 `crossbeam-channel` (`try_send`); only a successful send wakes
-  the event loop with a new `UserEvent::ConfigChanged`. This coalesces event
-  storms and keeps the queue bounded.
+- Watcher callbacks are debounced in `au-config` for a short quiet period
+  (60 ms) before invoking the caller; editors often truncate a file and write
+  its new contents in separate steps, and without the delay a live reload
+  could read an empty or half-written save (an empty TOML file is valid and
+  would transiently reset the running config to defaults).
+- `au-app` receives debounced watcher callbacks through a capacity-1
+  `crossbeam-channel` (`try_send`); only a successful send wakes the event
+  loop with a new `UserEvent::ConfigChanged`. This coalesces event storms and
+  keeps the queue bounded.
 - On `ConfigChanged`, the UI thread reloads from the explicit `--config` path
   or the platform default, reapplies CLI `Overrides` (`--shell`,
   `--working-dir`, `--allow-osc52`), and swaps `Config`. On error it logs a
@@ -642,5 +647,6 @@ latency. Invalid saves are safe but require fixing plus another save/event
 (or touching the file). WSL2 paths under `/mnt/c` may not emit inotify events,
 and editing targets of symlinks outside the watched directories may not
 trigger; both are documented in `docs/PLATFORMS.md`. Tests cover config and
-theme write events, missing-directory creation, unrelated-file filtering and
-override precedence.
+theme write events, rapid write settling, missing-directory creation,
+unrelated-file filtering and override precedence. A live Windows pass on
+2026-12-25 found the truncate-before-write race, which the debounce fixes.

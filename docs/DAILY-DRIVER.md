@@ -13,7 +13,7 @@ server/terminal host and pass/fail notes per platform.
 
 | Platform | Last checked | Notes |
 |---|---|---|
-| Windows 11 ARM64 | 2026-12-26 (partial) | Core render, scrollback (`PageUp`, wheel, `Shift+End`), selection highlight/copy, paste, OSC 52 allow/deny, OSC 8 rendering checked; remaining mouse-reporting matrix, double/triple click, hover/Ctrl-click launch, IME, DPI moved monitors |
+| Windows 11 ARM64 | 2026-12-25 (partial) | Core render, scrollback (`PageUp`, wheel, `Shift+End`), selection highlight/copy, paste, OSC 52 policies, OSC 8 rendering, and M5 config/CLI/hot-reload checks verified; remaining mouse-reporting matrix, double/triple click, hover/Ctrl-click launch, IME, DPI moved monitors |
 | Linux (X11 + Wayland) | Not yet run | CI compile/tests only so far |
 | macOS | Not yet run | CI compile/tests only so far |
 
@@ -42,25 +42,25 @@ server/terminal host and pass/fail notes per platform.
       different scaling (100%/125%/150%) and verify font/cell size follows.
 
 ### Configuration and hot reload
-- [ ] Create/edit the config file (or edit a theme file referenced by
+- [x] Create/edit the config file (or edit a theme file referenced by
       `theme = ...`) while `au` is running: changing `[colors]`, `font.size`,
       `font.family`, `general.cursor_blink` or `general.wheel_scroll_lines`
       updates the running window without restarting; changing `theme` to
       another file re-arms the watch and applies the new file.
-- [ ] Changing `clipboard.osc52` live switches `deny`/`allow`/`ask` behavior;
+- [x] Changing `clipboard.osc52` live switches `deny`/`allow`/`ask` behavior;
       if an `ask` prompt is pending when the policy changes to `allow`/`deny`,
       it resolves accordingly (and restores the title).
-- [ ] An invalid save (bad TOML, unknown key, invalid color, missing theme
+- [x] An invalid save (bad TOML, unknown key, invalid color, missing theme
       file) logs a warning naming the file/field and keeps the previous
       configuration; fixing the file applies without restart.
-- [ ] Creating a config file/directory that did not exist at launch is picked
+- [x] Creating a config file/directory that did not exist at launch is picked
       up; deleting the default config reverts to defaults, deleting an
       explicit `--config` file keeps the current config until recreated.
-- [ ] CLI overrides (`--shell`, `--working-dir`, `--allow-osc52`) still win
+- [x] CLI overrides (`--shell`, `--working-dir`, `--allow-osc52`) still win
       after a hot reload.
-- [ ] Live font/theme changes reflow grid and PTY correctly and keep the
+- [x] Live font/theme changes reflow grid and PTY correctly and keep the
       cursor and pointer state sane.
-- [ ] Editing `general.shell`, `general.working_directory` or `general.scrollback`
+- [x] Editing `general.shell`, `general.working_directory` or `general.scrollback`
       takes effect on the next launch (current session unchanged).
 
 ### Scrollback view
