@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::cell::{Attrs, Cell, Color, Pen};
 use crate::row::Row;
@@ -362,8 +362,11 @@ impl Screen {
 
     /// Fills the whole screen with `ch` and homes the cursor (`DECALN`).
     pub(crate) fn fill_with(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
         self.cells.fill(Cell {
             ch,
+            width: crate::cell::cluster_width(text),
             ..Cell::default()
         });
         self.cursor = Cursor::default();
@@ -395,7 +398,7 @@ impl Screen {
                 self.cells[index - 1] = Cell::default();
             }
             self.cells[index] = Cell::default();
-        } else if self.cells[index].ch.width() == Some(2) {
+        } else if self.cells[index].width == 2 {
             self.cells[index] = Cell::default();
             if col + 1 < self.cols {
                 self.cells[index + 1] = Cell::default();
@@ -579,7 +582,7 @@ impl Screen {
     }
 
     /// Maps a character through the active charset.
-    fn translate(&self, ch: char) -> char {
+    pub(crate) fn translate(&self, ch: char) -> char {
         let active = if self.gl == 1 { self.g1 } else { self.g0 };
         match active {
             Charset::Ascii => ch,
@@ -605,17 +608,30 @@ impl Screen {
 
     // ---- writing ---------------------------------------------------------
 
-    /// Writes one printable character at the cursor.
+    /// Writes one grapheme cluster at the cursor.
     ///
     /// Returns the row that scrolled off the top, if any, so the caller can
     /// move it to scrollback.
-    pub(crate) fn put_char(&mut self, ch: char, autowrap: bool) -> Option<Row> {
-        let ch = self.translate(ch);
-        let width = ch.width().unwrap_or(0);
-        if width == 0 {
-            self.append_combining(ch);
+    pub(crate) fn put_cluster(&mut self, text: &str, autowrap: bool) -> Option<Row> {
+        if text.is_empty() {
             return None;
         }
+        let mut width = usize::from(crate::cell::cluster_width(text));
+        if width == 0 {
+            // A combining-only cluster belongs to the previous cell; if it
+            // joins the previous grapheme (and possibly widens it, e.g. a
+            // variation selector), fold it in properly.
+            if !self.try_extend_previous(text) {
+                self.extend_previous(text);
+            }
+            return None;
+        }
+        // A cluster that continues the previous cell (e.g. a ZWJ emoji
+        // split across pty chunks) extends it instead of taking a new cell.
+        if self.try_extend_previous(text) {
+            return None;
+        }
+
         let mut scrolled = None;
         if self.wrap_pending && autowrap {
             self.mark_wrapped();
@@ -624,8 +640,8 @@ impl Screen {
         }
         self.wrap_pending = false;
 
-        let width = u16::try_from(width).unwrap_or(1);
-        let ch = if width == 2 && self.cursor.col + 1 >= self.cols {
+        let mut text = text;
+        if width == 2 && self.cursor.col + 1 >= self.cols {
             // A wide character cannot straddle the margin: blank the last
             // cell and continue on the next line.
             let row = self.cursor.row;
@@ -639,14 +655,10 @@ impl Screen {
             if self.cursor.col + 1 >= self.cols {
                 // Still no room (autowrap is off or there is one column):
                 // degrade to a blank rather than leave half a glyph.
-                ' '
-            } else {
-                ch
+                text = " ";
+                width = 1;
             }
-        } else {
-            ch
-        };
-        let width = if ch.width() == Some(2) { 2 } else { 1 };
+        }
 
         let row = self.cursor.row;
         let col = self.cursor.col;
@@ -656,23 +668,31 @@ impl Screen {
             self.clear_glyph_at(row, col + 1);
         }
         let index = self.index(row, col);
-        self.cells[index] = Cell::with_pen(ch, self.pen);
+        self.cells[index] = Cell::with_pen(text, self.pen);
         if width == 2 && col + 1 < self.cols {
             let tail = self.index(row, col + 1);
             self.cells[tail] = Cell {
                 wide_tail: true,
-                ..Cell::with_pen(' ', self.pen)
+                ..Cell::with_pen(" ", self.pen)
             };
         }
 
-        let next = col + width;
+        let next = col + u16::try_from(width).unwrap_or(1);
         if next >= self.cols {
             self.cursor.col = self.cols - 1;
             self.wrap_pending = true;
         } else {
             self.cursor.col = next;
         }
+        self.touch(row);
         scrolled
+    }
+
+    /// Test helper: writes a single character as its own cluster.
+    #[cfg(test)]
+    pub(crate) fn put_char(&mut self, ch: char, autowrap: bool) -> Option<Row> {
+        let mut buf = [0u8; 4];
+        self.put_cluster(ch.encode_utf8(&mut buf), autowrap)
     }
 
     /// Records that the cursor's row continues on the next row.
@@ -681,22 +701,114 @@ impl Screen {
         self.wrapped[row] = true;
     }
 
-    /// Attaches a zero-width character (combining mark) to the cell before
-    /// the cursor, which is where the base character was written.
-    fn append_combining(&mut self, ch: char) {
-        let (row, col) = if self.cursor.col > 0 {
+    /// Cell position just before the cursor, accounting for pending wrap and
+    /// skipping back from the tail half of a wide glyph.
+    fn previous_cell(&self) -> Option<(u16, u16)> {
+        let (row, col) = if self.wrap_pending {
+            (self.cursor.row, self.cursor.col)
+        } else if self.cursor.col > 0 {
             (self.cursor.row, self.cursor.col - 1)
         } else if self.cursor.row > 0 {
             (self.cursor.row - 1, self.cols - 1)
         } else {
-            return;
+            return None;
         };
-        let mut index = self.index(row, col);
-        if self.cells[index].wide_tail && col > 0 {
-            index -= 1;
+        if self.cells[self.index(row, col)].wide_tail && col > 0 {
+            Some((row, col - 1))
+        } else {
+            Some((row, col))
         }
-        self.cells[index].push_extra(ch);
+    }
+
+    /// Appends `text` to the previous cell without changing its width.
+    fn extend_previous(&mut self, text: &str) -> bool {
+        let Some((row, col)) = self.previous_cell() else {
+            return false;
+        };
+        let index = self.index(row, col);
+        self.cells[index].push_extra(text);
         self.touch(row);
+        true
+    }
+
+    /// Extends the previous cell when `text` continues its grapheme cluster
+    /// (combining marks, ZWJ sequences, modifiers, regional-indicator pairs
+    /// split across input chunks).
+    ///
+    /// If the combined cluster becomes two columns wide while the cursor is
+    /// right after it, the previous cell is widened together with its tail.
+    /// Returns `true` when the text was folded into the previous cell.
+    fn try_extend_previous(&mut self, text: &str) -> bool {
+        let Some((row, col)) = self.previous_cell() else {
+            return false;
+        };
+        let index = self.index(row, col);
+        let prev = &self.cells[index];
+        let first = text.chars().next().unwrap_or(' ');
+        let prev_last = prev
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.chars().next_back())
+            .unwrap_or(prev.ch);
+        let zero_width = crate::cell::cluster_width(text) == 0;
+        let continuation_start =
+            first == '\u{200D}' || is_regional_indicator(first) || is_emoji_modifier(first);
+        let continuation_context = prev_last == '\u{200D}'
+            || (is_regional_indicator(prev_last) && is_regional_indicator(first));
+        if !(zero_width || continuation_start || continuation_context) {
+            return false;
+        }
+        let prev_text = prev.text();
+        let mut joined = String::with_capacity(prev_text.len() + text.len());
+        joined.push_str(&prev_text);
+        joined.push_str(text);
+        if joined.graphemes(true).count() != 1 {
+            return false;
+        }
+
+        let prev_width = self.cells[index].width;
+        let new_width = crate::cell::cluster_width(&joined);
+        let tail_col = col + 1;
+        if prev_width == 1
+            && new_width == 2
+            && tail_col < self.cols
+            && self.cursor.row == row
+            && !self.wrap_pending
+            && self.cursor.col == tail_col
+        {
+            // The cursor sat exactly on the cell that must become the tail:
+            // clear it and widen the previous cell into a pair.
+            self.clear_glyph_at(row, tail_col);
+            let (fg, bg, attrs) = {
+                let lead = &mut self.cells[index];
+                let mut chars = joined.chars();
+                lead.ch = chars.next().unwrap_or(' ');
+                let rest = chars.as_str();
+                lead.extra = (!rest.is_empty()).then(|| Box::new(rest.to_string()));
+                lead.width = 2;
+                (lead.fg, lead.bg, lead.attrs)
+            };
+            let tail = self.index(row, tail_col);
+            self.cells[tail] = Cell {
+                wide_tail: true,
+                ..Cell::with_pen(" ", Pen { fg, bg, attrs })
+            };
+            let next = tail_col + 1;
+            if next >= self.cols {
+                self.cursor.col = self.cols - 1;
+                self.wrap_pending = true;
+            } else {
+                self.cursor.col = next;
+            }
+            self.touch(row);
+            return true;
+        }
+
+        // Same width (or no room to widen): keep the grid layout stable and
+        // append the rest of the cluster to the previous cell.
+        self.cells[index].push_extra(text);
+        self.touch(row);
+        true
     }
 
     /// Moves down one line, scrolling at the bottom margin.
@@ -966,7 +1078,17 @@ impl Screen {
 
 /// A cell that starts a wide (2-column) character.
 fn is_wide_lead(cell: &Cell) -> bool {
-    !cell.wide_tail && cell.ch.width() == Some(2)
+    !cell.wide_tail && cell.width == 2
+}
+
+/// Regional indicator symbols pair into flag emoji clusters.
+fn is_regional_indicator(ch: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
+}
+
+/// Fitzpatrick skin-tone modifiers extend emoji clusters.
+fn is_emoji_modifier(ch: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch)
 }
 
 /// Default tab stops: one every 8 columns.

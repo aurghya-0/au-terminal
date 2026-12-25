@@ -3,7 +3,6 @@
 
 use au_core::Terminal;
 use proptest::prelude::*;
-use unicode_width::UnicodeWidthChar;
 
 fn arbitrary_input() -> impl Strategy<Value = Vec<u8>> {
     proptest::collection::vec(any::<u8>(), 0..4096)
@@ -37,8 +36,8 @@ proptest! {
                     prop_assert!(col > 0);
                     let lead = screen.cell(row, col - 1);
                     prop_assert!(!lead.wide_tail);
-                    prop_assert_eq!(lead.ch.width(), Some(2));
-                } else if cell.ch.width() == Some(2) {
+                    prop_assert_eq!(lead.width, 2);
+                } else if cell.width == 2 {
                     prop_assert!(col + 1 < screen.cols());
                     prop_assert!(screen.cell(row, col + 1).wide_tail);
                 }

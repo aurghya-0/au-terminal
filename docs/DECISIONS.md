@@ -271,3 +271,50 @@ offscreen render target copied to the swapchain with damage scissors (deferred
 until profiling shows row rebuild or replay time mattering on slower GPUs or
 at larger resolutions).
 
+---
+
+## 0008: Grapheme clusters are segmented in the terminal core
+
+**Date:** 2026-12-25 · **Milestone:** M2/M3
+
+**Context:** The core previously wrote one cell per Unicode scalar value and
+only folded zero-width marks into the preceding cell. ZWJ emoji sequences,
+flags, skin-tone modifiers and variation selectors therefore split across
+several cells (and wide emoji sequences produced bogus tails). Rendering
+already shapes `cell.ch + cell.extra` as one run, so the terminal state model
+was the missing piece.
+
+**Decision:**
+- `au-core` depends on `unicode-segmentation` (MIT/Apache-2.0) and `Terminal`
+  buffers printable characters into a reusable `pending` string (flushed
+  before any control/escape/OSC/DCS action and at the end of `advance`, capped
+  at 256 bytes). `Perform::print` translates each character through the
+  active DEC charset immediately, then the buffer is split into extended
+  grapheme clusters and handed to `Screen::put_cluster`.
+- `Cell` gains a `width: u8` column count (0/1/2) computed with
+  `unicode_width::UnicodeWidthStr::width` on the full cluster, which handles
+  emoji presentation selectors, modifiers and ZWJ sequences. Wide-pair
+  checks, reflow and the proptest invariants use this stored width instead of
+  `char::width()`.
+- Clusters split across reads are rejoined by `Screen::try_extend_previous`:
+  zero-width clusters and clusters starting with a joiner, regional
+  indicator or skin-tone modifier are tested against the previous cell's
+  full cluster (`prev + text` is a single grapheme). Same-width joins append
+  to the previous cell; a 1→2 width join (e.g. `❤` then `FE0F`, or a split
+  flag) widens the previous cell into a proper wide pair when the cursor is
+  right after it. Combining marks after the last column attach to the cell
+  at the margin (`wrap_pending` handling).
+- Fixtures and unit tests cover ZWJ families, flags, skin tones, variation
+  selectors, combining marks and cross-read splits; `VT-SUPPORT.md` marks
+  grapheme clustering supported (color emoji still rendered via the RGBA
+  atlas; multi-glyph clusters render their primary shaped glyph).
+
+**Why:** Grapheme boundaries are terminal semantics: cell count, cursor
+advance, selection (M4) and copy should all agree on one cluster per cell.
+Keeping the base+`extra` cell shape and computing widths in the core avoids
+touching renderer interfaces while fixing width decisions everywhere.
+
+**Alternatives:** clustering only in `au-text` (rejected: core cell count and
+cursor/selection would disagree); delaying writes until a timer (rejected:
+output must be visible synchronously after `advance`).
+

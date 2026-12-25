@@ -43,7 +43,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 |---|---|---|
 | M0 — Scaffolding | Done | Workspace layout, pinned toolchain, lints, three-OS CI, window opens |
 | M1 — PTY plumbing | Done | Own PTY layer, shell detection, bounded reader thread, process-tree cleanup |
-| M2 — Terminal core | Mostly done | Parser, grid, scrollback/reflow, SGR, alt screen, wide chars, combining marks; remaining: full grapheme clustering, DECRQSS/DCS details |
+| M2 — Terminal core | Mostly done | Parser, grid, scrollback/reflow, SGR, alt screen, wide chars, combining marks, grapheme clustering; remaining: DECRQSS/DCS details |
 | M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction via full reset, `--trace` frame timings; offscreen partial redraws deferred (full-frame replay measured at ~59 fps full-screen scroll) |
 | M4 — Interaction | Started | Basic key forwarding works; full input encoding, mouse reporting, selection, copy/paste and scrolling not yet |
 | M5 — Configuration | Not started | `au-config` and CLI flags are placeholders |
@@ -61,8 +61,11 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
   (single, double, curly, dotted, dashed).
 - Alternate screen (mode 47/1047/1049), cursor save/restore, autowrap, origin
   mode, cursor visibility and blink mode.
-- Wide (CJK) characters stored as intact pairs, combining marks, and reflow of
-  both the primary screen and scrollback on resize.
+- Wide (CJK) characters stored as intact pairs, combined into single cells;
+  grapheme clustering via `unicode-segmentation` (combining marks, emoji ZWJ
+  sequences, flags, skin-tone modifiers, variation selectors) with clusters
+  split across pty reads rejoined; reflow of both the primary screen and
+  scrollback on resize.
 - Cursor position reports and VT102 device-attribute replies are queued and
   forwarded back to the PTY.
 - OSC 0/2 window title and OSC 7 working directory are stored per terminal.

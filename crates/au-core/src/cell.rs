@@ -1,5 +1,16 @@
 //! Cells, colors and character attributes.
 
+use unicode_width::UnicodeWidthStr;
+
+/// Display width of a grapheme cluster in terminal columns, clamped to the
+/// cell model's 0, 1 or 2 columns.
+///
+/// `unicode-width` handles emoji presentation sequences, modifiers and ZWJ
+/// sequences as two columns.
+pub(crate) fn cluster_width(text: &str) -> u8 {
+    u8::try_from(text.width().min(2)).unwrap_or(1)
+}
+
 /// A color as set by SGR.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Color {
@@ -105,7 +116,8 @@ pub struct Pen {
 /// One cell of the grid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell {
-    /// The character in this cell; a space for empty cells.
+    /// First character of the grapheme cluster in this cell; a space for
+    /// empty cells.
     pub ch: char,
     pub fg: Color,
     pub bg: Color,
@@ -113,8 +125,13 @@ pub struct Cell {
     /// True for the right half of a wide character (drawn as part of the
     /// leading cell, never on its own).
     pub wide_tail: bool,
-    /// Zero-width characters (combining marks) attached to `ch`.
+    /// The rest of the grapheme cluster (combining marks, variation
+    /// selectors, joiners, trailing emoji components).
     pub extra: Option<Box<String>>,
+    /// Columns occupied by the cluster: 0 for combining-only clusters
+    /// (which are folded into the preceding cell), 1 normally, 2 for wide
+    /// characters and emoji sequences.
+    pub width: u8,
 }
 
 impl Default for Cell {
@@ -126,6 +143,7 @@ impl Default for Cell {
             attrs: Attrs::default(),
             wide_tail: false,
             extra: None,
+            width: 1,
         }
     }
 }
@@ -141,26 +159,42 @@ impl Cell {
             && self.attrs == Attrs::default()
     }
 
-    /// A cell filled with `pen`'s style.
-    pub(crate) fn with_pen(ch: char, pen: Pen) -> Self {
+    /// A cell holding one grapheme cluster with `pen`'s style.
+    pub(crate) fn with_pen(text: &str, pen: Pen) -> Self {
+        let mut chars = text.chars();
+        let ch = chars.next().unwrap_or(' ');
+        let rest = chars.as_str();
+        let extra = (!rest.is_empty()).then(|| Box::new(rest.to_string()));
         Self {
             ch,
             fg: pen.fg,
             bg: pen.bg,
             attrs: pen.attrs,
             wide_tail: false,
-            extra: None,
+            extra,
+            width: cluster_width(text),
         }
     }
 
-    /// Appends a zero-width character to this cell.
-    pub(crate) fn push_extra(&mut self, ch: char) {
-        if let Some(extra) = &mut self.extra {
-            extra.push(ch);
-        } else {
-            let mut extra = String::new();
-            extra.push(ch);
-            self.extra = Some(Box::new(extra));
+    /// Reconstructs the full grapheme cluster stored in this cell.
+    pub(crate) fn text(&self) -> String {
+        let mut text =
+            String::with_capacity(self.ch.len_utf8() + self.extra.as_ref().map_or(0, |e| e.len()));
+        text.push(self.ch);
+        if let Some(extra) = &self.extra {
+            text.push_str(extra);
+        }
+        text
+    }
+
+    /// Appends text to this cell's cluster, keeping the cell's width.
+    pub(crate) fn push_extra(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match &mut self.extra {
+            Some(extra) => extra.push_str(text),
+            None => self.extra = Some(Box::new(text.to_string())),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! The `Terminal`: VT parser plus primary/alternate screens and scrollback.
 
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
 use vte::{Params, Perform};
 
 use crate::cell::{Cell, Color, Pen, Underline};
@@ -10,6 +10,10 @@ use crate::scrollback::Scrollback;
 
 /// Default scrollback cap: 10k lines.
 pub const DEFAULT_SCROLLBACK: usize = 10_000;
+
+/// Printable bytes buffered before flushing complete grapheme clusters.
+/// Bounds the pending buffer for streams that never send a control byte.
+const MAX_PENDING_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhichScreen {
@@ -28,6 +32,9 @@ pub struct Terminal {
     title: String,
     cwd: Option<String>,
     responses: Vec<u8>,
+    /// Printable text accumulated until it can be split into grapheme
+    /// clusters and written to the active screen.
+    pending: String,
 }
 
 impl Terminal {
@@ -42,6 +49,7 @@ impl Terminal {
             title: String::new(),
             cwd: None,
             responses: Vec::new(),
+            pending: String::new(),
         }
     }
 
@@ -54,6 +62,24 @@ impl Terminal {
         let mut parser = std::mem::replace(&mut self.parser, vte::Parser::new());
         parser.advance(self, bytes);
         self.parser = parser;
+        // Show trailing printable text immediately; clusters split across
+        // reads are rejoined by the screen's continuation handling.
+        self.flush_pending();
+    }
+
+    /// Writes any buffered printable text, one grapheme cluster per cell.
+    fn flush_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        let autowrap = self.active().modes().autowrap;
+        for cluster in pending.graphemes(true) {
+            let scrolled = self.active_mut().put_cluster(cluster, autowrap);
+            self.after_scroll(scrolled);
+        }
+        pending.clear();
+        self.pending = pending;
     }
 
     /// The screen currently displayed (what renderers read).
@@ -252,6 +278,7 @@ impl Terminal {
         self.title.clear();
         self.cwd = None;
         self.responses.clear();
+        self.pending.clear();
     }
 
     /// Fills the screen with `E` (`DECALN`), used by terminal tests.
@@ -419,7 +446,7 @@ fn layout_line(
         degraded = line
             .iter()
             .map(|cell| {
-                if cell.wide_tail || cell.ch.width() == Some(2) {
+                if cell.wide_tail || cell.width == 2 {
                     Cell::default()
                 } else {
                     cell.clone()
@@ -434,7 +461,7 @@ fn layout_line(
     let mut current: Vec<Cell> = Vec::with_capacity(width);
     for (index, cell) in line.iter().enumerate() {
         // Keep wide characters whole.
-        if cell.ch.width() == Some(2) && !cell.wide_tail && current.len() + 1 == width {
+        if cell.width == 2 && !cell.wide_tail && current.len() + 1 == width {
             current.push(Cell::default());
             rows.push(Row::new(std::mem::take(&mut current), true));
         }
@@ -471,12 +498,15 @@ fn layout_line(
 
 impl Perform for Terminal {
     fn print(&mut self, ch: char) {
-        let autowrap = self.active().modes().autowrap;
-        let scrolled = self.active_mut().put_char(ch, autowrap);
-        self.after_scroll(scrolled);
+        let translated = self.active().translate(ch);
+        self.pending.push(translated);
+        if self.pending.len() >= MAX_PENDING_BYTES {
+            self.flush_pending();
+        }
     }
 
     fn execute(&mut self, byte: u8) {
+        self.flush_pending();
         match byte {
             0x08 => self.active_mut().backspace(),
             0x09 => self.active_mut().tab(),
@@ -494,6 +524,7 @@ impl Perform for Terminal {
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        self.flush_pending();
         if ignore {
             return;
         }
@@ -590,6 +621,7 @@ impl Perform for Terminal {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        self.flush_pending();
         if ignore {
             return;
         }
@@ -616,6 +648,7 @@ impl Perform for Terminal {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        self.flush_pending();
         let Some((kind, rest)) = params.split_first() else {
             return;
         };
@@ -639,11 +672,15 @@ impl Perform for Terminal {
     }
 
     // DCS payloads (e.g. sixel, DECRQSS) are consumed and ignored for now.
-    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {}
+    fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {
+        self.flush_pending();
+    }
 
     fn put(&mut self, _byte: u8) {}
 
-    fn unhook(&mut self) {}
+    fn unhook(&mut self) {
+        self.flush_pending();
+    }
 }
 
 /// Applies the `38`/`48` extended color forms; returns how many parameters
@@ -756,6 +793,98 @@ mod tests {
         assert_eq!(terminal.responses(), b"\x1b[3;4R");
         terminal.clear_responses();
         assert_eq!(terminal.responses(), b"");
+    }
+
+    #[test]
+    fn grapheme_clusters_take_the_right_cells() {
+        let mut terminal = Terminal::new(30, 2, 0);
+        terminal.advance("👨‍👩‍👧A🇺🇸B👍🏽C❤️D❤E".as_bytes());
+        let screen = terminal.screen();
+        // Family ZWJ sequence: one two-column cell.
+        assert_eq!(screen.cell(0, 0).text(), "👨‍👩‍👧");
+        assert_eq!(screen.cell(0, 0).width, 2);
+        assert!(screen.cell(0, 1).wide_tail);
+        assert_eq!(screen.cell(0, 2).ch, 'A');
+        // Regional-indicator flag pair: one two-column cell.
+        assert_eq!(screen.cell(0, 3).text(), "🇺🇸");
+        assert_eq!(screen.cell(0, 3).width, 2);
+        assert!(screen.cell(0, 4).wide_tail);
+        assert_eq!(screen.cell(0, 5).ch, 'B');
+        // Emoji with a skin-tone modifier: one two-column cell.
+        assert_eq!(screen.cell(0, 6).text(), "👍🏽");
+        assert_eq!(screen.cell(0, 6).width, 2);
+        assert!(screen.cell(0, 7).wide_tail);
+        assert_eq!(screen.cell(0, 8).ch, 'C');
+        // Heart + emoji presentation selector widens to two columns...
+        assert_eq!(screen.cell(0, 9).text(), "❤️");
+        assert_eq!(screen.cell(0, 9).width, 2);
+        assert!(screen.cell(0, 10).wide_tail);
+        assert_eq!(screen.cell(0, 11).ch, 'D');
+        // ...while a bare heart stays one column.
+        assert_eq!(screen.cell(0, 12).ch, '❤');
+        assert_eq!(screen.cell(0, 12).width, 1);
+        assert_eq!(screen.cell(0, 13).ch, 'E');
+        assert_eq!(screen.cursor().col, 14);
+
+        // A combining mark extends the previous cell instead of a new one.
+        let mut terminal = Terminal::new(30, 1, 0);
+        terminal.advance("e\u{301}x".as_bytes());
+        let screen = terminal.screen();
+        assert_eq!(screen.cell(0, 0).text(), "e\u{301}");
+        assert_eq!(screen.cell(0, 0).width, 1);
+        assert_eq!(screen.cell(0, 1).ch, 'x');
+    }
+
+    #[test]
+    fn grapheme_clusters_join_across_reads() {
+        // ZWJ family split across three reads.
+        let mut terminal = Terminal::new(10, 2, 0);
+        terminal.advance("👨".as_bytes());
+        terminal.advance("\u{200D}".as_bytes());
+        terminal.advance("👩".as_bytes());
+        let screen = terminal.screen();
+        assert_eq!(screen.cell(0, 0).text(), "👨\u{200D}👩");
+        assert_eq!(screen.cell(0, 0).width, 2);
+        assert!(screen.cell(0, 1).wide_tail);
+        assert_eq!(screen.cursor().col, 2);
+
+        // Flag split between its two regional indicators; the second read
+        // widens the previous cell if its lone width was one column.
+        let mut terminal = Terminal::new(10, 2, 0);
+        terminal.advance("🇺".as_bytes());
+        terminal.advance("🇸".as_bytes());
+        let screen = terminal.screen();
+        assert_eq!(screen.cell(0, 0).text(), "🇺🇸");
+        assert_eq!(screen.cell(0, 0).width, 2);
+        assert!(screen.cell(0, 1).wide_tail);
+        assert_eq!(screen.cursor().col, 2);
+
+        // Variation selector in a later read widens a lone heart.
+        let mut terminal = Terminal::new(10, 2, 0);
+        terminal.advance("❤".as_bytes());
+        terminal.advance("\u{FE0F}".as_bytes());
+        let screen = terminal.screen();
+        assert_eq!(screen.cell(0, 0).text(), "❤\u{FE0F}");
+        assert_eq!(screen.cell(0, 0).width, 2);
+        assert!(screen.cell(0, 1).wide_tail);
+        assert_eq!(screen.cursor().col, 2);
+
+        // A combining mark split from its base attaches to the previous cell.
+        let mut terminal = Terminal::new(10, 1, 0);
+        terminal.advance("e".as_bytes());
+        terminal.advance("\u{301}".as_bytes());
+        let screen = terminal.screen();
+        assert_eq!(screen.cell(0, 0).text(), "e\u{301}");
+        assert_eq!(screen.cursor().col, 1);
+    }
+
+    #[test]
+    fn combining_mark_after_last_column_attaches_to_it() {
+        let mut terminal = Terminal::new(4, 1, 0);
+        terminal.advance("abcd\u{301}".as_bytes());
+        let screen = terminal.screen();
+        assert_eq!(screen.cell(0, 3).text(), "d\u{301}");
+        assert_eq!(screen.cursor().col, 3);
     }
 
     #[test]

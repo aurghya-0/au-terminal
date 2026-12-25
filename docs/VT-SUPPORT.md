@@ -102,7 +102,8 @@ colon form `4:2` for double underline.
 | ASCII | supported |
 | Wide characters (CJK) | supported (wide cells are kept as intact pairs) |
 | Combining marks | supported (attached to the preceding cell) |
-| Emoji / multi-codepoint grapheme clusters | partial (base char plus appended marks; color emoji render via an RGBA atlas) |
+| Grapheme clusters (emoji ZWJ sequences, flags, skin tones, variation selectors, combining marks) | supported (segmented with `unicode-segmentation`; one cell per cluster; color emoji render via an RGBA atlas; clusters split across reads are rejoined) |
+| Grapheme cluster rendering | partial (each cluster is shaped as one run; complex multi-glyph clusters render their primary glyph) |
 | DEC Special Graphics (line drawing) | supported |
 | Background color erase (BCE) | supported for erase/insert/scroll |
 
@@ -118,6 +119,5 @@ colon form `4:2` for double underline.
 
 ## Looking ahead (M2 remainder)
 
-- Full grapheme clustering with `unicode-segmentation` (emoji ZWJ sequences).
 - `DECRQSS`, DCS payloads (currently consumed and ignored).
 - Selection state (M4) and OSC 8 hyperlink storage.
