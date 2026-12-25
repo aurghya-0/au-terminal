@@ -70,7 +70,8 @@ database; the terminal core must stay pure.
 
 **First-slice limits (tracked as M3 work):** whole-screen redraw every frame
 (no damage tracking), no atlas eviction, fixed font size with no DPI scaling,
-no ligatures, no color emoji, no blink.
+no ligatures, no color emoji, no blink. Damage tracking and DPI scaling were
+added in [0004](#0004-row-level-damage-tracking-and-scale-factor-driven-font-size).
 
 **Why:** Keeps the dependency direction intact (`au-render → {au-core,
 au-text}`), and the glyph cache means the expensive shaping path runs once per
@@ -79,4 +80,57 @@ distinct cluster.
 **Alternatives:** shaping whole rows per frame (rejected: cache misses on
 every scroll); rasterizing with swash directly and skipping cosmic-text
 (rejected: loses fallback and complex-script shaping).
+
+---
+
+## 0004: Row-level damage tracking and scale-factor-driven font size
+
+**Date:** 2026-12-25 · **Milestone:** M3
+
+**Context:** The first slice rebuilt every row's instance buffers on every
+frame, and a DPI change only reconfigured the swapchain: the font size stayed
+at 16 physical pixels, so text shrank relative to the window when moving to a
+scaled display.
+
+**Decision:**
+- `au-core::Screen` owns a per-row damage bitset plus a full-damage flag.
+  Every grid mutation (writes, combining marks, erase/insert/delete, scrolls,
+  cursor movement, cursor visibility/blink mode toggles, alternate-screen
+  switches, resize) marks the affected rows; full damage means every row is
+  reported by `Damage::changed_rows()`. `Terminal::clear_damage()` resets the
+  active screen only after the renderer reports a presented frame.
+- `au-render` keeps per-row vertex buffers. A frame rebuilds and uploads only
+  the rows in `Screen::damage().changed_rows()`; a layout change (surface
+  size, grid dimensions, cell metrics) or full damage rebuilds all rows.
+- Every frame still clears and replays the cached per-row buffers. Swapchain
+  contents are not guaranteed to survive between frames, so a true partial
+  GPU redraw would need an offscreen cached frame plus damage-rect blending;
+  that is deferred until profiling shows row rebuilds or full replay matter.
+  Because the cursor is drawn as a foreground/background swap, cursor moves
+  damage both the old and new cursor rows (coarser than per-cell damage).
+- DPI: the base font size is `au_text::DEFAULT_FONT_SIZE` (16 logical px)
+  multiplied by the window's scale factor. `au-app` passes
+  `window.scale_factor()` to `Renderer::new` and handles
+  `WindowEvent::ScaleFactorChanged`; `Renderer::set_scale_factor` clamps the
+  factor to `0.25..=8.0`, re-measures the cell at the new physical font size
+  (`FontSystem::set_size` also clears the glyph cache and swash cache),
+  resets the atlas shelf and glyph caches, drops the per-row buffers, and
+  `au-app` re-syncs the terminal/PTY grid (reflow) after both
+  `ScaleFactorChanged` and `Resized`.
+
+**Why:** Row damage avoids re-shaping, re-rasterizing and re-uploading
+unchanged rows while keeping the renderer independent of swapchain history.
+Deriving the font size from the scale factor keeps glyphs sharp at native
+resolution on every monitor instead of scaling a fixed-size bitmap.
+
+**Alternatives:** per-cell damage regions with scissored redraws (rejected for
+now: swapchain contents cannot be assumed preserved, and per-row buffers are
+simpler to test); pre-scaling the framebuffer with a render-target scale
+(rejected: blurry text); letting the platform scale the window content
+(rejected: loses sharpness).
+
+**Consequences / limits:** the atlas still never evicts, and re-scaling resets
+its allocator without clearing the texture (old texels become unreferenced
+garbage); damage is row-granular; cursor blink still needs a timer in
+`au-app`.
 

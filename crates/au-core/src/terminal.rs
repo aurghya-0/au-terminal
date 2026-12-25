@@ -61,6 +61,11 @@ impl Terminal {
         self.active()
     }
 
+    /// Clears damage on the active screen once a frame has been drawn.
+    pub fn clear_damage(&mut self) {
+        self.active_mut().clear_damage();
+    }
+
     /// Lines that scrolled off the primary screen.
     pub fn scrollback(&self) -> &Scrollback {
         &self.scrollback
@@ -214,6 +219,7 @@ impl Terminal {
             self.alternate.clear();
         }
         self.active = WhichScreen::Alternate;
+        self.alternate.mark_damaged();
     }
 
     fn leave_alternate(&mut self, restore_cursor: bool) {
@@ -222,6 +228,7 @@ impl Terminal {
         }
         Self::carry_state(&self.alternate, &mut self.primary);
         self.active = WhichScreen::Primary;
+        self.primary.mark_damaged();
         if restore_cursor {
             self.primary.restore_cursor();
         }
@@ -340,8 +347,14 @@ impl Terminal {
                     self.active_mut().goto(row, 0);
                 }
                 7 => self.active_mut().modes_mut().autowrap = enable,
-                12 => self.active_mut().modes_mut().cursor_blink = enable,
-                25 => self.active_mut().modes_mut().cursor_visible = enable,
+                12 => {
+                    self.active_mut().modes_mut().cursor_blink = enable;
+                    self.active_mut().touch_cursor();
+                }
+                25 => {
+                    self.active_mut().modes_mut().cursor_visible = enable;
+                    self.active_mut().touch_cursor();
+                }
                 47 | 1047 => self.set_alternate(enable, true, false),
                 1000 => self.set_mouse(MouseMode::Press, enable),
                 1002 => self.set_mouse(MouseMode::Drag, enable),
@@ -655,11 +668,62 @@ fn component(value: u16) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::Terminal;
+    use crate::Cell;
 
     fn run(input: &str, cols: u16, rows: u16) -> String {
         let mut terminal = Terminal::new(cols, rows, 100);
         terminal.advance(input.as_bytes());
         terminal.screen().dump()
+    }
+
+    #[test]
+    fn damage_covers_every_changed_cell() {
+        let sequences: &[&[u8]] = &[
+            b"hello",
+            b"\r\nworld",
+            b"\x1b[2J",
+            b"\x1b[1;2H\x1b[K",
+            b"\x1b[2@",
+            b"\x1b[2P",
+            b"\x1b[L",
+            b"\x1b[M",
+            b"abcdefghij",
+            b"\x1b[?1049h\x1b[2;2Halt",
+            b"\x1b[?1049l",
+            b"a\x1b[2;3H\x1b[?25l\x1b[?25h",
+            b"\x1b[2;4r\x1b[4;1H\n",
+            b"\x1b#8",
+            b"\x08\x09",
+            b"\x1b[3;3H\x1b[2J",
+            "e\u{0301}".as_bytes(),
+            b"\x1b[2;1H\x1b[1P\x1b[1@",
+        ];
+        let mut terminal = Terminal::new(10, 5, 100);
+        for sequence in sequences {
+            terminal.clear_damage();
+            let before: Vec<Vec<Cell>> = (0..terminal.screen().rows())
+                .map(|row| {
+                    (0..terminal.screen().cols())
+                        .map(|col| terminal.screen().cell(row, col).clone())
+                        .collect()
+                })
+                .collect();
+            terminal.advance(sequence);
+            let screen = terminal.screen();
+            let damage = screen.damage();
+            for row in 0..screen.rows() {
+                let changed = (0..screen.cols()).any(|col| {
+                    let old = &before[usize::from(row)][usize::from(col)];
+                    screen.cell(row, col) != old
+                });
+                assert!(
+                    !changed || damage.includes(row),
+                    "row {row} changed by {sequence:?} but was not marked damaged"
+                );
+            }
+            terminal.clear_damage();
+            assert!(terminal.screen().damage().is_empty());
+        }
     }
 
     #[test]

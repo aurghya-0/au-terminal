@@ -42,10 +42,26 @@ high-level platform strategy.
 - Nested jobs are allowed on Windows 8+, so running inside another job (IDE,
   CI sandbox) is fine.
 
+### DPI and window scaling
+
+- The window requests per-monitor DPI awareness via `winit` (default manifest
+  behavior). The font size is 16 logical pixels × the window scale factor, so
+  at 150% scaling the renderer asks `au-text` for a 24 physical-pixel font and
+  recomputes the cell metrics from the real font.
+- `WindowEvent::ScaleFactorChanged` is followed (not always immediately) by
+  `Resized`; `au-app` handles both and re-syncs the grid/PTY on each. A
+  transient extra PTY resize is harmless (terminal reflow handles it), and
+  syncing in both handlers keeps platforms that only send one event correct.
+- Dragging the window between monitors with different scaling resets the
+  atlas shelf (glyphs are re-rasterized at the new size); stale atlas texels
+  are never referenced again.
+
 ### Console details
 
 - ConPTY reflows on resize and redraws heavily; expect redundant output in the
-  parser (M2) and batch/damage-track it.
+  parser (M2). `au-core` tracks per-row damage and `au-render` rebuilds only
+  damaged rows, so redundant ConPTY redraws mostly cost parser time, not
+  glyph shaping.
 - Alt-screen handling by ConPTY has known quirks; test resize during
   alt-screen explicitly.
 

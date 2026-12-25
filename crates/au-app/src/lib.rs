@@ -50,6 +50,9 @@ struct App {
     output: Option<Receiver<Vec<u8>>>,
     terminal: Option<Terminal>,
     renderer: Option<Renderer>,
+    /// Grid size last applied to the terminal and pty, to skip redundant
+    /// reflows when a resize or scale change leaves the grid dimensions alone.
+    grid_size: Option<(u16, u16)>,
     modifiers: ModifiersState,
     proxy: EventLoopProxy<UserEvent>,
     fatal: Option<RunError>,
@@ -63,6 +66,7 @@ impl App {
             output: None,
             terminal: None,
             renderer: None,
+            grid_size: None,
             modifiers: ModifiersState::empty(),
             proxy,
             fatal: None,
@@ -124,6 +128,10 @@ impl App {
             return;
         };
         let (cols, rows) = renderer.grid_size();
+        if self.grid_size == Some((cols, rows)) {
+            return;
+        }
+        self.grid_size = Some((cols, rows));
         let size = PtySize::new(rows, cols);
         if let Some(terminal) = &mut self.terminal {
             terminal.resize(size.cols, size.rows);
@@ -168,7 +176,12 @@ impl ApplicationHandler<UserEvent> for App {
         };
 
         let size = window.inner_size();
-        let renderer = match Renderer::new(Arc::clone(&window), size.width, size.height) {
+        let renderer = match Renderer::new(
+            Arc::clone(&window),
+            size.width,
+            size.height,
+            window.scale_factor(),
+        ) {
             Ok(renderer) => renderer,
             Err(err) => {
                 self.fatal = Some(err.into());
@@ -179,6 +192,7 @@ impl ApplicationHandler<UserEvent> for App {
         let (cols, rows) = renderer.grid_size();
         self.terminal = Some(Terminal::new(cols, rows, DEFAULT_SCROLLBACK));
         self.renderer = Some(renderer);
+        self.grid_size = Some((cols, rows));
         if let Err(err) = self.start_shell(PtySize::new(rows, cols)) {
             self.fatal = Some(err);
             event_loop.exit();
@@ -208,13 +222,24 @@ impl ApplicationHandler<UserEvent> for App {
                     window.request_redraw();
                 }
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_scale_factor(scale_factor);
+                }
+                self.sync_grid_size();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } => self.send_key(&event),
             WindowEvent::RedrawRequested => {
-                if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &self.terminal) {
-                    renderer.draw(terminal.screen());
+                if let (Some(renderer), Some(terminal)) = (&mut self.renderer, &mut self.terminal)
+                    && renderer.draw(terminal.screen())
+                {
+                    terminal.clear_damage();
                 }
             }
             _ => {}

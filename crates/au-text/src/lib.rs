@@ -16,8 +16,8 @@ use cosmic_text::{
     SwashCache, fontdb,
 };
 
-/// Font size in physical pixels.
-const FONT_SIZE: f32 = 16.0;
+/// Default font size in physical pixels at 100% display scaling.
+pub const DEFAULT_FONT_SIZE: f32 = 16.0;
 
 /// Cell metrics in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,40 +64,58 @@ struct GlyphKey {
 pub struct FontSystem {
     fonts: CosmicFontSystem,
     swash: SwashCache,
+    font_size: f32,
     metrics: Metrics,
     cache: HashMap<GlyphKey, Option<Glyph>>,
 }
 
 impl FontSystem {
-    /// Discovers system fonts and measures the monospace cell.
+    /// Discovers system fonts and measures the monospace cell at
+    /// [`DEFAULT_FONT_SIZE`].
     pub fn new() -> Self {
-        let mut fonts = CosmicFontSystem::new();
-        let mut buffer = Buffer::new(&mut fonts, LineMetrics::new(FONT_SIZE, FONT_SIZE));
-        buffer.set_text(
-            "M",
-            &Attrs::new().family(Family::Monospace),
-            Shaping::Advanced,
-            None,
-        );
-        buffer.shape_until_scroll(&mut fonts, false);
-        let (cell_width, line_height, baseline) =
-            buffer
-                .layout_runs()
-                .next()
-                .map_or((FONT_SIZE * 0.6, FONT_SIZE, FONT_SIZE), |run| {
-                    let width = run.glyphs.first().map_or(FONT_SIZE * 0.6, |glyph| glyph.w);
-                    (width, run.line_height.max(FONT_SIZE), run.line_y)
-                });
+        let fonts = CosmicFontSystem::new();
+        Self::with_fonts(fonts, DEFAULT_FONT_SIZE)
+    }
+
+    /// Discovers system fonts and measures the monospace cell at `size`
+    /// physical pixels.
+    pub fn with_size(size: f32) -> Self {
+        let fonts = CosmicFontSystem::new();
+        Self::with_fonts(fonts, size)
+    }
+
+    fn with_fonts(mut fonts: CosmicFontSystem, size: f32) -> Self {
+        let font_size = size.max(1.0);
+        let metrics = measure(&mut fonts, font_size);
         Self {
             fonts,
             swash: SwashCache::new(),
-            metrics: Metrics {
-                cell_width: cell_width.max(1.0).ceil(),
-                cell_height: line_height.ceil(),
-                baseline,
-            },
+            font_size,
+            metrics,
             cache: HashMap::new(),
         }
+    }
+
+    /// Changes the font size in physical pixels (e.g. on a DPI change).
+    ///
+    /// Re-measures the cell, clears the glyph cache and resets the swash
+    /// cache so memory stays bounded across scaling changes. Keeps the
+    /// discovered font database. Returns `true` if the size changed.
+    pub fn set_size(&mut self, size: f32) -> bool {
+        let font_size = size.max(1.0);
+        if font_size.to_bits() == self.font_size.to_bits() {
+            return false;
+        }
+        self.font_size = font_size;
+        self.metrics = measure(&mut self.fonts, font_size);
+        self.cache.clear();
+        self.swash = SwashCache::new();
+        true
+    }
+
+    /// Current font size in physical pixels.
+    pub fn font_size(&self) -> f32 {
+        self.font_size
     }
 
     /// Cell metrics in physical pixels.
@@ -135,7 +153,7 @@ impl FontSystem {
             });
         let mut buffer = Buffer::new(
             &mut self.fonts,
-            LineMetrics::new(FONT_SIZE, self.metrics.cell_height),
+            LineMetrics::new(self.font_size, self.metrics.cell_height),
         );
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
@@ -184,6 +202,31 @@ impl Default for FontSystem {
     }
 }
 
+/// Measures the monospace cell metrics for `size` physical pixels.
+fn measure(fonts: &mut CosmicFontSystem, size: f32) -> Metrics {
+    let mut buffer = Buffer::new(fonts, LineMetrics::new(size, size));
+    buffer.set_text(
+        "M",
+        &Attrs::new().family(Family::Monospace),
+        Shaping::Advanced,
+        None,
+    );
+    buffer.shape_until_scroll(fonts, false);
+    let (cell_width, line_height, baseline) =
+        buffer
+            .layout_runs()
+            .next()
+            .map_or((size * 0.6, size, size), |run| {
+                let width = run.glyphs.first().map_or(size * 0.6, |glyph| glyph.w);
+                (width, run.line_height.max(size), run.line_y)
+            });
+    Metrics {
+        cell_width: cell_width.max(1.0).ceil(),
+        cell_height: line_height.ceil(),
+        baseline,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FontSystem, Style};
@@ -194,6 +237,25 @@ mod tests {
         assert!(metrics.cell_width >= 1.0);
         assert!(metrics.cell_height >= 1.0);
         assert!(metrics.baseline > 0.0);
+    }
+
+    #[test]
+    fn size_changes_rescale_metrics_and_clear_the_cache() {
+        let mut fonts = FontSystem::new();
+        let small = fonts.metrics();
+        let half = fonts.set_size(8.0);
+        assert!(half);
+        let large = fonts.metrics();
+        assert!(large.cell_width < small.cell_width);
+        assert!(large.cell_height < small.cell_height);
+        assert!(fonts.glyph("A", Style::default()).is_some());
+        // Setting the same size again is a no-op.
+        assert!(!fonts.set_size(8.0));
+        assert!(fonts.set_size(32.0));
+        let huge = fonts.metrics();
+        assert!(huge.cell_width > small.cell_width);
+        assert!(huge.cell_height > small.cell_height);
+        assert!(fonts.glyph("A", Style::default()).is_some());
     }
 
     #[test]

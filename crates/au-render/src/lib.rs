@@ -6,9 +6,15 @@
 //! which is cached, and the resulting bitmaps are packed into one R8 atlas
 //! texture.
 //!
-//! First slice notes: the whole screen is redrawn every frame (damage
-//! tracking comes later), the atlas never evicts (it is 2048x2048 and logs
-//! when full), and DPI changes simply resize the surface.
+//! Rendering is damage driven: [`au_core::Screen::damage`] reports which rows
+//! changed since the last frame, and only those rows are rebuilt and uploaded
+//! into per-row instance buffers. Every frame still presents the full cached
+//! screen (swapchain contents are not guaranteed to survive, so partial
+//! GPU-side redraws would need an offscreen surface; M3 notes track that).
+//!
+//! DPI scaling multiplies the base font size by the window's scale factor;
+//! changing it re-measures the font, clears the glyph caches and resets the
+//! atlas. The atlas never evicts (2048x2048, logs when full).
 
 // GPU math is all about small pixel coordinates: converting between
 // integer dimensions and f32 clip space is intentional everywhere below.
@@ -19,13 +25,19 @@
 )]
 
 use std::collections::HashMap;
+use std::mem::size_of;
 
 use au_core::{Cell, Color, Screen};
-use au_text::{FontSystem, Style};
+use au_text::{DEFAULT_FONT_SIZE, FontSystem, Metrics, Style};
 use bytemuck::{Pod, Zeroable};
 
 /// Atlas texture edge length in pixels.
 const ATLAS_SIZE: u32 = 2048;
+
+/// Bounds on the display scale factor, to keep absurd values from asking for
+/// gigapixel fonts.
+const MIN_SCALE_FACTOR: f64 = 0.25;
+const MAX_SCALE_FACTOR: f64 = 8.0;
 
 /// Default foreground: light grey.
 const FOREGROUND: [f32; 4] = [0.85, 0.85, 0.85, 1.0];
@@ -65,7 +77,7 @@ pub enum RenderError {
     #[error("no GPU adapter available: {0}")]
     Adapter(#[from] wgpu::RequestAdapterError),
     /// The logical device could not be created.
-    #[error("could not create a GPU device: {0}")]
+    #[error("could not create GPU device: {0}")]
     Device(#[from] wgpu::RequestDeviceError),
 }
 
@@ -87,45 +99,63 @@ struct GlyphInstance {
     color: [f32; 4],
 }
 
-/// A growable instance buffer.
-struct InstanceBuffer {
-    buffer: wgpu::Buffer,
-    capacity: u64,
+/// Per-row instance buffers. Only damaged rows are rebuilt and uploaded.
+struct RowInstances {
+    background_buffer: wgpu::Buffer,
+    background_capacity: u64,
+    background_count: u32,
+    glyph_buffer: wgpu::Buffer,
+    glyph_capacity: u64,
+    glyph_count: u32,
 }
 
-impl InstanceBuffer {
-    const INITIAL_CAPACITY: u64 = 64 * 1024;
-
-    fn new(device: &wgpu::Device, label: &str) -> Self {
+impl RowInstances {
+    fn new(device: &wgpu::Device, cols: u16) -> Self {
+        // At most one background and one underline/cursor quad per cell, and
+        // at most one glyph per cell.
+        let background_capacity =
+            (u64::from(cols) * 2).max(1) * size_of::<BackgroundInstance>() as u64;
+        let glyph_capacity = u64::from(cols).max(1) * size_of::<GlyphInstance>() as u64;
         Self {
-            buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: Self::INITIAL_CAPACITY,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            capacity: Self::INITIAL_CAPACITY,
+            background_buffer: create_instance_buffer(device, "backgrounds", background_capacity),
+            background_capacity,
+            background_count: 0,
+            glyph_buffer: create_instance_buffer(device, "glyphs", glyph_capacity),
+            glyph_capacity,
+            glyph_count: 0,
         }
     }
+}
 
-    fn upload<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[T]) {
-        let bytes = bytemuck::cast_slice(data);
-        if bytes.is_empty() {
-            return;
-        }
-        let needed = bytes.len() as u64;
-        if needed > self.capacity {
-            let capacity = needed.next_power_of_two();
-            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
-                size: capacity,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.capacity = capacity;
-        }
-        queue.write_buffer(&self.buffer, 0, bytes);
+fn create_instance_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// Uploads `data` into `buffer`, growing it when needed.
+fn upload_instances<T: Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buffer: &mut wgpu::Buffer,
+    capacity: &mut u64,
+    data: &[T],
+    label: &str,
+) {
+    let bytes = bytemuck::cast_slice(data);
+    if bytes.is_empty() {
+        return;
     }
+    let needed = bytes.len() as u64;
+    if needed > *capacity {
+        let new_capacity = needed.next_power_of_two();
+        *buffer = create_instance_buffer(device, label, new_capacity);
+        *capacity = new_capacity;
+    }
+    queue.write_buffer(buffer, 0, bytes);
 }
 
 /// A glyph placed in the atlas.
@@ -136,13 +166,6 @@ struct AtlasGlyph {
     size: [f32; 2],
     left: i32,
     top: i32,
-}
-
-/// Where a rasterized glyph lives in the atlas.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct GlyphKey {
-    text: String,
-    style: Style,
 }
 
 /// Simple shelf allocator for the atlas.
@@ -178,6 +201,51 @@ struct Upload {
     data: Vec<u8>,
 }
 
+/// The layout the cached row buffers were built for.
+///
+/// A change in any field invalidates every row, so the next frame rebuilds
+/// them all. Cell metrics are compared by bit pattern to keep the key `Eq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    width: u32,
+    height: u32,
+    cols: u16,
+    rows: u16,
+    cell_width_bits: u32,
+    cell_height_bits: u32,
+}
+
+impl Layout {
+    fn new(width: u32, height: u32, screen: &Screen, metrics: Metrics) -> Self {
+        let cell_width = metrics.cell_width;
+        let cell_height = metrics.cell_height;
+        let cols = visible_cell_count(width, cell_width, screen.cols());
+        let rows = visible_cell_count(height, cell_height, screen.rows());
+        Self {
+            width,
+            height,
+            cols,
+            rows,
+            cell_width_bits: cell_width.to_bits(),
+            cell_height_bits: cell_height.to_bits(),
+        }
+    }
+
+    fn cell_width(self) -> f32 {
+        f32::from_bits(self.cell_width_bits)
+    }
+
+    fn cell_height(self) -> f32 {
+        f32::from_bits(self.cell_height_bits)
+    }
+}
+
+/// Number of cells of size `cell` that fit in `pixels`, capped by `limit`.
+fn visible_cell_count(pixels: u32, cell: f32, limit: u16) -> u16 {
+    let fits = (pixels as f32 / cell.max(1.0)) as u32;
+    u16::try_from(fits).unwrap_or(u16::MAX).min(limit)
+}
+
 /// The GPU renderer.
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -187,24 +255,26 @@ pub struct Renderer {
 
     background_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
-    background_buffer: InstanceBuffer,
-    glyph_buffer: InstanceBuffer,
+    rows: Vec<RowInstances>,
+    layout: Option<Layout>,
 
     atlas_texture: wgpu::Texture,
     atlas_bind_group: wgpu::BindGroup,
     shelf: Shelf,
     uploads: Vec<Upload>,
-    glyph_cache: HashMap<GlyphKey, Option<AtlasGlyph>>,
+    simple_glyphs: [HashMap<char, AtlasGlyph>; 4],
+    cluster_glyphs: [HashMap<String, AtlasGlyph>; 4],
     atlas_full_logged: bool,
 
     fonts: FontSystem,
+    scale_factor: f64,
     backgrounds: Vec<BackgroundInstance>,
     glyphs: Vec<GlyphInstance>,
 }
 
 impl Renderer {
     /// Creates the GPU state for `target` (usually `Arc<winit::Window>`) with
-    /// an initial surface size.
+    /// an initial physical surface size and display scale factor.
     ///
     /// # Errors
     /// Returns an error when the surface, adapter or device cannot be created.
@@ -212,6 +282,7 @@ impl Renderer {
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
         height: u32,
+        scale_factor: f64,
     ) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(target)?;
@@ -260,12 +331,12 @@ impl Renderer {
         let (atlas_texture, atlas_layout, atlas_bind_group) = create_atlas(&device);
         let glyph_pipeline = build_glyph_pipeline(&device, &glyph_shader, format, &atlas_layout);
 
+        let scale_factor = clamp_scale(scale_factor);
         Ok(Self {
             surface,
             background_pipeline,
             glyph_pipeline,
-            background_buffer: InstanceBuffer::new(&device, "backgrounds"),
-            glyph_buffer: InstanceBuffer::new(&device, "glyphs"),
+            rows: Vec::new(),
             device,
             queue,
             config,
@@ -277,12 +348,46 @@ impl Renderer {
                 height: 0,
             },
             uploads: Vec::new(),
-            glyph_cache: HashMap::new(),
+            simple_glyphs: empty_glyph_cache(),
+            cluster_glyphs: empty_glyph_cache(),
             atlas_full_logged: false,
-            fonts: FontSystem::new(),
+            fonts: FontSystem::with_size(font_size_for(scale_factor)),
+            scale_factor,
             backgrounds: Vec::new(),
             glyphs: Vec::new(),
+            layout: None,
         })
+    }
+
+    /// Current display scale factor.
+    pub fn scale_factor(&self) -> f64 {
+        self.scale_factor
+    }
+
+    /// Applies a new display scale factor.
+    ///
+    /// This re-measures the font at the scaled size, clears the glyph caches
+    /// and resets the atlas; the next [`Self::draw`] rebuilds every row.
+    /// Returns `true` when the scale factor actually changed.
+    pub fn set_scale_factor(&mut self, scale_factor: f64) -> bool {
+        let scale_factor = clamp_scale(scale_factor);
+        if scale_factor.to_bits() == self.scale_factor.to_bits() {
+            return false;
+        }
+        self.scale_factor = scale_factor;
+        self.fonts.set_size(font_size_for(scale_factor));
+        self.shelf = Shelf {
+            x: 0,
+            y: 0,
+            height: 0,
+        };
+        self.uploads.clear();
+        self.simple_glyphs = empty_glyph_cache();
+        self.cluster_glyphs = empty_glyph_cache();
+        self.atlas_full_logged = false;
+        self.layout = None;
+        self.rows.clear();
+        true
     }
 
     /// Cell size in physical pixels, derived from the font metrics.
@@ -307,33 +412,58 @@ impl Renderer {
         )
     }
 
-    /// Updates the surface for a new window size.
+    /// Updates the surface for a new physical window size.
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
+            return;
+        }
+        if width == self.config.width && height == self.config.height {
             return;
         }
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        // The next draw sees a different layout and rebuilds every row.
     }
 
-    /// Draws one screen and presents it.
-    pub fn draw(&mut self, screen: &Screen) {
-        self.build_instances(screen);
+    /// Draws `screen` and presents one frame.
+    ///
+    /// Only rows reported by [`au_core::Screen::damage`] (or every row when
+    /// the layout or the screen's full-damage flag demands it) are rebuilt.
+    /// Returns `true` if a frame was presented; the caller can then clear
+    /// the screen's damage.
+    pub fn draw(&mut self, screen: &Screen) -> bool {
+        let Some(frame) = self.acquire_frame() else {
+            return false;
+        };
+
+        let layout = Layout::new(
+            self.config.width,
+            self.config.height,
+            screen,
+            self.fonts.metrics(),
+        );
+        let layout_changed = self.layout != Some(layout);
+        if layout_changed {
+            self.rows = (0..layout.rows)
+                .map(|_| RowInstances::new(&self.device, layout.cols))
+                .collect();
+            self.layout = Some(layout);
+        }
+
+        if layout_changed || screen.damage().is_full() {
+            for row in 0..layout.rows {
+                self.rebuild_row(screen, row);
+            }
+        } else {
+            for row in screen.damage().changed_rows() {
+                if row < layout.rows {
+                    self.rebuild_row(screen, row);
+                }
+            }
+        }
         self.upload_atlas();
 
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return;
-            }
-            other => {
-                tracing::debug!(?other, "skipping frame: surface unavailable");
-                return;
-            }
-        };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -364,126 +494,191 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if !self.backgrounds.is_empty() {
-                pass.set_pipeline(&self.background_pipeline);
-                pass.set_vertex_buffer(0, self.background_buffer.buffer.slice(..));
-                pass.draw(0..6, 0..self.backgrounds.len() as u32);
+            pass.set_pipeline(&self.background_pipeline);
+            for row in &self.rows {
+                if row.background_count == 0 {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, row.background_buffer.slice(..));
+                pass.draw(0..6, 0..row.background_count);
             }
-            if !self.glyphs.is_empty() {
-                pass.set_pipeline(&self.glyph_pipeline);
-                pass.set_bind_group(0, &self.atlas_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.glyph_buffer.buffer.slice(..));
-                pass.draw(0..6, 0..self.glyphs.len() as u32);
+            pass.set_pipeline(&self.glyph_pipeline);
+            pass.set_bind_group(0, &self.atlas_bind_group, &[]);
+            for row in &self.rows {
+                if row.glyph_count == 0 {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, row.glyph_buffer.slice(..));
+                pass.draw(0..6, 0..row.glyph_count);
             }
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
+        true
     }
 
-    /// Rebuilds the instance lists for `screen`.
-    fn build_instances(&mut self, screen: &Screen) {
-        self.backgrounds.clear();
-        self.glyphs.clear();
+    /// Acquires the next swapchain image, reconfiguring once if the surface
+    /// is outdated or lost.
+    fn acquire_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
+        let mut reconfigured = false;
+        loop {
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(texture)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => return Some(texture),
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    if reconfigured {
+                        return None;
+                    }
+                    self.surface.configure(&self.device, &self.config);
+                    reconfigured = true;
+                }
+                other => {
+                    tracing::debug!(?other, "skipping frame: surface unavailable");
+                    return None;
+                }
+            }
+        }
+    }
 
-        let metrics = self.fonts.metrics();
-        let (cell_width, cell_height) = (metrics.cell_width, metrics.cell_height);
-        let (view_width, view_height) = (self.config.width as f32, self.config.height as f32);
-        let cols = (view_width / cell_width) as u16;
-        let rows = (view_height / cell_height) as u16;
+    /// Rebuilds the instance lists of one row and uploads them.
+    fn rebuild_row(&mut self, screen: &Screen, row: u16) {
+        let Some(layout) = self.layout else {
+            return;
+        };
+        let cell_width = layout.cell_width();
+        let cell_height = layout.cell_height();
+        let view = [layout.width as f32, layout.height as f32];
+        let [view_width, view_height] = view;
         let cursor = screen.cursor();
         let cursor_visible = screen.modes().cursor_visible;
 
-        for row in 0..rows.min(screen.rows()) {
-            for col in 0..cols.min(screen.cols()) {
-                let cell = screen.cell(row, col);
-                if cell.wide_tail {
-                    continue;
-                }
-                let (mut fg, mut bg) = (color(cell.fg, FOREGROUND), color(cell.bg, BACKGROUND));
-                if cell.attrs.reverse {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if cell.attrs.dim {
-                    fg = [fg[0] * 0.6, fg[1] * 0.6, fg[2] * 0.6, fg[3]];
-                }
-                let x = f32::from(col) * cell_width;
-                let y = f32::from(row) * cell_height;
-                let is_cursor = cursor_visible && cursor.row == row && cursor.col == col;
-                if is_cursor {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
+        self.backgrounds.clear();
+        self.glyphs.clear();
 
-                if bg != BACKGROUND || is_cursor {
-                    self.push_background(x, y, cell_width, cell_height, bg);
-                }
-                if cell.attrs.underline {
-                    self.push_background(x, y + cell_height - 2.0, cell_width, 2.0, fg);
-                }
+        for col in 0..layout.cols {
+            let cell = screen.cell(row, col);
+            if cell.wide_tail {
+                continue;
+            }
+            let (mut fg, mut bg) = (color(cell.fg, FOREGROUND), color(cell.bg, BACKGROUND));
+            if cell.attrs.reverse {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.attrs.dim {
+                fg = [fg[0] * 0.6, fg[1] * 0.6, fg[2] * 0.6, fg[3]];
+            }
+            let x = f32::from(col) * cell_width;
+            let y = f32::from(row) * cell_height;
+            let is_cursor = cursor_visible && cursor.row == row && cursor.col == col;
+            if is_cursor {
+                std::mem::swap(&mut fg, &mut bg);
+            }
 
-                let text = glyph_text(cell);
-                if text == " " || text.is_empty() {
-                    continue;
-                }
-                let style = Style {
-                    bold: cell.attrs.bold,
-                    italic: cell.attrs.italic,
-                };
-                if let Some(glyph) = self.atlas_glyph(&text, style) {
-                    self.glyphs.push(GlyphInstance {
-                        pos: [
-                            clip_x(x + glyph.left as f32, view_width),
-                            clip_y(y + glyph.top as f32, view_height),
-                        ],
-                        size: [
-                            glyph.size[0] / view_width * 2.0,
-                            -glyph.size[1] / view_height * 2.0,
-                        ],
-                        uv_pos: glyph.uv_pos,
-                        uv_size: glyph.uv_size,
-                        color: fg,
-                    });
-                }
+            if bg != BACKGROUND || is_cursor {
+                push_background(
+                    &mut self.backgrounds,
+                    view,
+                    x,
+                    y,
+                    cell_width,
+                    cell_height,
+                    bg,
+                );
+            }
+            if cell.attrs.underline {
+                push_background(
+                    &mut self.backgrounds,
+                    view,
+                    x,
+                    y + cell_height - 2.0,
+                    cell_width,
+                    2.0,
+                    fg,
+                );
+            }
+
+            if cell.extra.is_none() && cell.ch == ' ' {
+                continue;
+            }
+            let style = Style {
+                bold: cell.attrs.bold,
+                italic: cell.attrs.italic,
+            };
+            if let Some(glyph) = self.atlas_glyph(cell, style) {
+                self.glyphs.push(GlyphInstance {
+                    pos: [
+                        clip_x(x + glyph.left as f32, view_width),
+                        clip_y(y + glyph.top as f32, view_height),
+                    ],
+                    size: [
+                        glyph.size[0] / view_width * 2.0,
+                        -glyph.size[1] / view_height * 2.0,
+                    ],
+                    uv_pos: glyph.uv_pos,
+                    uv_size: glyph.uv_size,
+                    color: fg,
+                });
             }
         }
 
-        let device = &self.device;
-        let queue = &self.queue;
-        self.background_buffer
-            .upload(device, queue, &self.backgrounds);
-        self.glyph_buffer.upload(device, queue, &self.glyphs);
+        let state = &mut self.rows[usize::from(row)];
+        state.background_count = u32::try_from(self.backgrounds.len()).unwrap_or(u32::MAX);
+        upload_instances(
+            &self.device,
+            &self.queue,
+            &mut state.background_buffer,
+            &mut state.background_capacity,
+            &self.backgrounds,
+            "backgrounds",
+        );
+        state.glyph_count = u32::try_from(self.glyphs.len()).unwrap_or(u32::MAX);
+        upload_instances(
+            &self.device,
+            &self.queue,
+            &mut state.glyph_buffer,
+            &mut state.glyph_capacity,
+            &self.glyphs,
+            "glyphs",
+        );
     }
 
-    fn push_background(&mut self, x: f32, y: f32, width: f32, height: f32, color: [f32; 4]) {
-        let (view_width, view_height) = (self.config.width as f32, self.config.height as f32);
-        self.backgrounds.push(BackgroundInstance {
-            pos: [clip_x(x, view_width), clip_y(y, view_height)],
-            size: [width / view_width * 2.0, -height / view_height * 2.0],
-            color,
-        });
-    }
-
-    /// Returns the atlas placement for `text`, rasterizing if needed.
-    fn atlas_glyph(&mut self, text: &str, style: Style) -> Option<AtlasGlyph> {
-        let key = GlyphKey {
-            text: text.to_string(),
-            style,
-        };
-        if let Some(cached) = self.glyph_cache.get(&key) {
-            return *cached;
+    /// Returns the atlas placement for a cell, rasterizing if needed.
+    fn atlas_glyph(&mut self, cell: &Cell, style: Style) -> Option<AtlasGlyph> {
+        let slot = style_index(style);
+        if let Some(extra) = &cell.extra {
+            let mut text = String::with_capacity(cell.ch.len_utf8() + extra.len());
+            text.push(cell.ch);
+            text.push_str(extra);
+            if let Some(&placed) = self.cluster_glyphs[slot].get(&text) {
+                return Some(placed);
+            }
+            let placed = self.place_glyph(&text, style)?;
+            self.cluster_glyphs[slot].insert(text, placed);
+            return Some(placed);
         }
+        if let Some(&placed) = self.simple_glyphs[slot].get(&cell.ch) {
+            return Some(placed);
+        }
+        let mut buffer = [0u8; 4];
+        let placed = self.place_glyph(cell.ch.encode_utf8(&mut buffer), style)?;
+        self.simple_glyphs[slot].insert(cell.ch, placed);
+        Some(placed)
+    }
 
-        let Some(glyph) = self.fonts.glyph(text, style) else {
-            self.glyph_cache.insert(key, None);
+    /// Rasterizes one glyph and allocates it in the atlas.
+    fn place_glyph(&mut self, text: &str, style: Style) -> Option<AtlasGlyph> {
+        if self.atlas_full_logged {
             return None;
-        };
-
-        let (width, height) = (glyph.width, glyph.height);
+        }
+        let glyph = self.fonts.glyph(text, style)?;
+        let width = glyph.width;
+        let height = glyph.height;
+        let left = glyph.left;
+        let top = glyph.top;
+        let data = glyph.data.clone();
         let Some((x, y)) = self.shelf.allocate(width, height) else {
-            if !self.atlas_full_logged {
-                tracing::warn!("glyph atlas is full; further glyphs will not render");
-                self.atlas_full_logged = true;
-            }
-            self.glyph_cache.insert(key, None);
+            tracing::warn!("glyph atlas is full; further glyphs will not render");
+            self.atlas_full_logged = true;
             return None;
         };
 
@@ -494,17 +689,16 @@ impl Renderer {
                 height as f32 / ATLAS_SIZE as f32,
             ],
             size: [width as f32, height as f32],
-            left: glyph.left,
-            top: glyph.top,
+            left,
+            top,
         };
         self.uploads.push(Upload {
             x,
             y,
             width,
             height,
-            data: glyph.data.clone(),
+            data,
         });
-        self.glyph_cache.insert(key, Some(placed));
         Some(placed)
     }
 
@@ -538,6 +732,48 @@ impl Renderer {
     }
 }
 
+/// Clamps a display scale factor into the supported range.
+fn clamp_scale(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() {
+        scale_factor.clamp(MIN_SCALE_FACTOR, MAX_SCALE_FACTOR)
+    } else {
+        1.0
+    }
+}
+
+/// Physical font size for a display scale factor.
+fn font_size_for(scale_factor: f64) -> f32 {
+    let scaled = DEFAULT_FONT_SIZE * scale_factor as f32;
+    scaled.max(1.0)
+}
+
+/// Empty glyph caches indexed by style.
+fn empty_glyph_cache<T>() -> [HashMap<T, AtlasGlyph>; 4] {
+    std::array::from_fn(|_| HashMap::new())
+}
+
+/// Style to cache slot: bit 0 is bold, bit 1 is italic.
+fn style_index(style: Style) -> usize {
+    usize::from(style.bold) | (usize::from(style.italic) << 1)
+}
+
+/// Pushes a solid quad in pixel coordinates.
+fn push_background(
+    out: &mut Vec<BackgroundInstance>,
+    [view_width, view_height]: [f32; 2],
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: [f32; 4],
+) {
+    out.push(BackgroundInstance {
+        pos: [clip_x(x, view_width), clip_y(y, view_height)],
+        size: [width / view_width * 2.0, -height / view_height * 2.0],
+        color,
+    });
+}
+
 /// Builds the background (solid quads) pipeline.
 fn build_background_pipeline(
     device: &wgpu::Device,
@@ -557,7 +793,7 @@ fn build_background_pipeline(
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<BackgroundInstance>() as wgpu::BufferAddress,
+                array_stride: size_of::<BackgroundInstance>() as wgpu::BufferAddress,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &[
                     wgpu::VertexAttribute {
@@ -680,7 +916,7 @@ fn build_glyph_pipeline(
             entry_point: Some("vs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GlyphInstance>() as wgpu::BufferAddress,
+                array_stride: size_of::<GlyphInstance>() as wgpu::BufferAddress,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &[
                     wgpu::VertexAttribute {
@@ -727,16 +963,6 @@ fn build_glyph_pipeline(
         multiview_mask: None,
         cache: None,
     })
-}
-
-/// The text of one cell: the base character plus any combining marks.
-fn glyph_text(cell: &Cell) -> String {
-    let mut text = String::new();
-    text.push(cell.ch);
-    if let Some(extra) = &cell.extra {
-        text.push_str(extra);
-    }
-    text
 }
 
 /// Converts a terminal color into RGBA floats.
@@ -786,7 +1012,13 @@ fn clip_y(y: f32, height: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BASIC_COLORS, indexed};
+    use au_core::Screen;
+    use au_text::Metrics;
+
+    use super::{
+        BASIC_COLORS, DEFAULT_FONT_SIZE, Layout, clamp_scale, font_size_for, indexed,
+        visible_cell_count,
+    };
 
     #[test]
     fn palette_expansion() {
@@ -795,5 +1027,58 @@ mod tests {
         assert_eq!(indexed(232), [8.0 / 255.0, 8.0 / 255.0, 8.0 / 255.0, 1.0]);
         // 16 starts the 6x6x6 cube at black.
         assert_eq!(indexed(16), [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn scale_factor_scales_font_size() {
+        assert_eq!(font_size_for(1.0), DEFAULT_FONT_SIZE);
+        assert!(font_size_for(2.0) > DEFAULT_FONT_SIZE);
+        assert!(font_size_for(1.5) > DEFAULT_FONT_SIZE);
+        assert_eq!(clamp_scale(f64::NAN), 1.0);
+        assert_eq!(clamp_scale(0.0), 0.25);
+        assert_eq!(clamp_scale(100.0), 8.0);
+    }
+
+    #[test]
+    fn visible_cells_fit_and_clamp() {
+        assert_eq!(visible_cell_count(100, 10.0, 80), 10);
+        assert_eq!(visible_cell_count(100, 10.0, 5), 5);
+        assert_eq!(visible_cell_count(0, 10.0, 80), 0);
+        assert_eq!(visible_cell_count(100, 0.0, 80), 80);
+    }
+
+    #[test]
+    fn layout_invalidates_on_surface_grid_or_metric_changes() {
+        let screen = Screen::new(80, 24);
+        let metrics = Metrics {
+            cell_width: 10.0,
+            cell_height: 20.0,
+            baseline: 15.0,
+        };
+        let base = Layout::new(800, 600, &screen, metrics);
+        assert_eq!((base.cols, base.rows), (80, 24));
+        // Identical inputs produce an equal layout (no row rebuild).
+        assert_eq!(base, Layout::new(800, 600, &screen, metrics));
+        // A narrower surface shrinks the grid.
+        let narrower = Layout::new(790, 600, &screen, metrics);
+        assert_ne!(base, narrower);
+        assert_eq!((narrower.cols, narrower.rows), (79, 24));
+        // A DPI-driven metric change invalidates the layout too.
+        let scaled = Layout::new(
+            800,
+            600,
+            &screen,
+            Metrics {
+                cell_width: 15.0,
+                cell_height: 30.0,
+                baseline: 22.0,
+            },
+        );
+        assert_ne!(base, scaled);
+        assert_eq!((scaled.cols, scaled.rows), (53, 20));
+        // The layout is clamped to the terminal grid, not the window.
+        let tiny = Screen::new(4, 2);
+        let clamped = Layout::new(800, 600, &tiny, metrics);
+        assert_eq!((clamped.cols, clamped.rows), (4, 2));
     }
 }
