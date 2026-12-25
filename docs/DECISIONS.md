@@ -1025,3 +1025,53 @@ runtime (rejected: winit needs RGBA and a full SVG renderer is unjustified).
 256×256 RGBA output, transparent corners, opaque center and rejection of
 invalid bytes. Executable `.ico`, `.icns` and `.desktop` icon installation
 remain M7 packaging work; live icon checks are in `docs/DAILY-DRIVER.md`.
+
+---
+
+## 0022: Conformance baseline, parser fuzz target and M7 fixes
+
+**Date:** 2026-12-25 · **Milestone:** M7
+
+**Context:** M7 starts with conformance and fuzzing. The terminal had no
+repeatable conformance run, and the only parser robustness check was the
+proptest invariant test. Running esctest2 and vttest exposed both basic
+compatibility gaps and a long list of xterm/VT420+ features outside the
+current VT102 core.
+
+**Decision:**
+- Add a standalone cargo-fuzz crate in `fuzz/` depending on `au-core`.
+  `parser` drives arbitrary bytes through random grid sizes (1x1 to 120x40),
+  scrollback caps, chunking and a mid-run resize, asserts bounded scrollback
+  and in-range cursor state, and touches responses, title/cwd, viewport,
+  dump and selection snapshots. A nightly GitHub Actions workflow runs it
+  with a 300 s budget; local validation ran 25 s clean.
+- Fix basic conformance gaps without expanding into full VT420/xterm
+  emulation: ED 3 clears scrollback only, DECSTR soft reset, DECRQCRA
+  replies (with esctest's modern xterm checksum convention), REP, ANSI
+  IRM/LNM, xterm 1048 save/restore, DECID, alternate-screen 47/1047/1049
+  cursor/clear semantics, origin-mode cursor position reports, HPR, DECALN
+  margin reset, OSC 0/1/2 window and icon titles, and xterm window-op
+  size/title reports plus push/pop title pairs.
+- Record the local baseline in `docs/VT-SUPPORT.md`: esctest2 invoked with
+  `--expected-terminal=xterm --xterm-checksum=334` gave 294 passed, 40 known
+  bugs and 306 failed assertions grouped into documented unsupported feature
+  families; vttest 2.7 menus 1-4, 6, 8-10 were exercised with DA2 and
+  DECREQTPARM report exceptions and menus 5/7/11/12 excluded. Keep the
+  baseline as a living section and list the remaining gaps explicitly.
+
+**Why:** A documented baseline catches regressions now and makes the
+remaining compatibility work visible without pretending the terminal is
+already a full xterm/VT420 implementation. The fuzz target adds the
+state-machine coverage proptests cannot provide.
+
+**Alternatives:** gating M7 on full xterm/VT420 emulation (rejected: those
+features are outside v0.1); committing a WSL/Python PTY harness (rejected:
+environment-specific; the commands and results are documented instead);
+only documenting failures without fixing basics (rejected: DECSTR, REP,
+IRM, DECRQCRA and alternate-screen behavior were low-risk and broadly
+compatible).
+
+**Tests and consequences:** Unit tests, a new `conformance-editing.vtt`
+fixture and existing fixtures/proptests cover the new behaviors. The 306
+esctest assertion failures remain documented exceptions; visual review of
+vttest screen dumps remains a manual release check.

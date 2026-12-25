@@ -73,6 +73,10 @@ pub enum MouseMode {
 pub struct Modes {
     /// Autowrap at the right margin (`DECAWM`, on by default).
     pub autowrap: bool,
+    /// Insert mode (`IRM`, ANSI mode 4): printing shifts the rest of the line right.
+    pub insert_mode: bool,
+    /// Linefeed mode (`LNM`, ANSI mode 20): LF/VT/FF also carriage-return.
+    pub linefeed_mode: bool,
     /// Origin mode: cursor addressing is relative to the scroll region.
     pub origin: bool,
     /// Whether the cursor is shown.
@@ -95,6 +99,8 @@ impl Default for Modes {
     fn default() -> Self {
         Self {
             autowrap: true,
+            insert_mode: false,
+            linefeed_mode: false,
             origin: false,
             cursor_visible: true,
             cursor_blink: true,
@@ -114,6 +120,7 @@ struct SavedCursor {
     col: u16,
     pen: Pen,
     wrap_pending: bool,
+    origin: bool,
 }
 
 /// Character set designated into a G slot.
@@ -381,6 +388,8 @@ impl Screen {
             ..Cell::default()
         });
         self.cursor = Cursor::default();
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
         self.wrap_pending = false;
         self.mark_damaged();
     }
@@ -554,12 +563,30 @@ impl Screen {
         self.touch_cursor_move(old_row);
     }
 
+    /// Copies the cursor position from another screen (used when switching
+    /// between the main and alternate screens).
+    pub(crate) fn copy_cursor_from(&mut self, other: &Self) {
+        self.cursor = other.cursor;
+    }
+
+    /// Soft terminal reset (`DECSTR`): defaults modes, pen, margins and the
+    /// saved cursor, while leaving the screen contents and cursor in place.
+    pub(crate) fn soft_reset(&mut self) {
+        self.modes = Modes::default();
+        self.pen = Pen::default();
+        self.saved = SavedCursor::default();
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.wrap_pending = false;
+    }
+
     pub(crate) fn save_cursor(&mut self) {
         self.saved = SavedCursor {
             row: self.cursor.row,
             col: self.cursor.col,
             pen: self.pen.clone(),
             wrap_pending: self.wrap_pending,
+            origin: self.modes.origin,
         };
     }
 
@@ -569,6 +596,7 @@ impl Screen {
         self.cursor.col = self.saved.col.min(self.cols - 1);
         self.pen = self.saved.pen.clone();
         self.wrap_pending = self.saved.wrap_pending;
+        self.modes.origin = self.saved.origin;
         self.touch_cursor_move(old_row);
     }
 
@@ -671,6 +699,9 @@ impl Screen {
             }
         }
 
+        if self.modes.insert_mode {
+            self.insert_chars(u16::try_from(width).unwrap_or(1));
+        }
         let row = self.cursor.row;
         let col = self.cursor.col;
         // Overwriting half of a wide glyph must remove the other half too.
@@ -1042,11 +1073,7 @@ impl Screen {
                 self.mark_damaged();
                 false
             }
-            3 => {
-                self.fill_blank(0..self.cells.len());
-                self.mark_damaged();
-                true
-            }
+            3 => true,
             _ => false,
         }
     }

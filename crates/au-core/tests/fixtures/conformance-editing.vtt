@@ -1,0 +1,2 @@
+#! size=16x6 scrollback=50
+\e#8\e[1;1Habc\e[1;1H\e[4hX\e[4l\e[2;1Hq\e[2b\e[3;1Hbcd\e[3J\e[4;1Habc\r\e[4h\e[!pX

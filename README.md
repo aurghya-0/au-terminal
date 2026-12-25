@@ -48,7 +48,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 | M4 — Interaction | Nearly done | `au-input` legacy key encoding, mouse reporting (1000/1002/1003, legacy + SGR), focus and bracketed-paste encoding; scrollback viewport (wheel/keys), selection (drag/double/triple click), copy/paste, OSC 8 hover/Ctrl-click and OSC 52 policy; remaining: manual daily-driver pass on Linux/macOS, kitty keyboard protocol later |
 | M5 — Configuration | Done | Validated `au-config` schema, per-OS paths, theme files, CLI flags (`--config`, `--shell`, `--working-dir`, `--log-level`, `--help`, `--version`) wired through app/renderer/PTY; hot reload of theme/font/OSC 52 policy/cursor blink/wheel lines |
 | M6 — Platform hardening + tabs | In progress | ConPTY edge cases done (alt-screen resize, exit codes/final output drain, redraw-storm backpressure with tests); IME preedit/commit, dead keys and macOS Option-as-Meta config implemented (CJK manual pass pending); focus reporting (1004) sends focus-in/out and releases held mouse buttons on focus loss; tabs and multiple windows implemented (clickable tab bar, per-tab sessions/scrollback, keyboard shortcuts, event routing by session id; Windows keyboard/visual pass done); X11 clipboard selection implemented (arboard CLIPBOARD/PRIMARY routing for OSC 52 `c`/`p`/`s`, selection release copy-to-primary and middle-click paste when mouse reporting is off; Linux manual pass pending); Wayland fractional scaling implemented (fractional font metrics, scale/surface reconciliation from both scale and resize events, IME cursor invalidation; live Wayland pass pending); embedded window/taskbar icon applied to every window (desktop/bundle icons remain M7 packaging); all M6 implementation items done, live platform/IME passes remain |
-| M7 — Quality & distribution | Planned | `vttest`/`esctest`, fuzzing, benchmarks, release packaging |
+| M7 — Quality & distribution | In progress | Conformance baseline recorded in `docs/VT-SUPPORT.md`: esctest2 294 passed / 40 known bugs / 306 failed (documented unsupported families); vttest 2.7 menus 1-4, 6, 8-10 exercised with report exceptions; `cargo-fuzz` parser target clean (28k execs) with nightly CI workflow; remaining: close conformance gaps, benchmarks, release packaging |
 
 ## Features
 
@@ -213,6 +213,7 @@ terminal semantics; memory is bounded everywhere.
 | `crates/au-input` | Keyboard, mouse, paste and focus encoding (legacy VT now; kitty keyboard protocol later) |
 | `crates/au-config` | TOML configuration schema, defaults, per-OS paths, theme files, validation and `notify`-based file watching |
 | `docs/` | [VT support](docs/VT-SUPPORT.md), [platform notes](docs/PLATFORMS.md), [decision log](docs/DECISIONS.md), [manual checklist](docs/DAILY-DRIVER.md) |
+| `fuzz/` | cargo-fuzz parser target for `au-core`, run nightly in CI |
 | `assets/` | Logo mark and wordmark: `icon.svg`, `logo-light.svg`, `logo-dark.svg`, plus PNG exports; `icon-256.png` is embedded as the window/taskbar icon |
 | `plan.md` | Roadmap, architecture and performance targets (source of truth) |
 

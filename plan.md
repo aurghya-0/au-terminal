@@ -86,7 +86,8 @@ au-terminal/
 │   ├── au-text/                # font discovery, shaping, metrics, fallback
 │   ├── au-input/               # key/mouse/paste/focus encoding (legacy VT; kitty later)
 │   └── au-config/              # TOML schema, defaults, themes, hot reload
-└── .github/workflows/          # CI matrix: windows-latest, ubuntu-latest, macos-latest
+├── fuzz/                       # cargo-fuzz target for the au-core parser
+└── .github/workflows/          # CI matrix + nightly parser fuzz run
 ```
 
 **Dependency direction** (enforced in review):
@@ -134,7 +135,7 @@ All third-party dependencies must be **MIT / Apache-2.0 / BSD / ISC** licensed. 
 - Alternate screen (`1049`), cursor save/restore, bracketed paste, focus reporting.
 - Scrollback ring buffer with configurable cap, reflow on resize.
 - Mouse reporting: 1000/1002/1003 with SGR (1006) encoding.
-- OSC: title (0/2), cwd (7), hyperlinks (8), clipboard (52, policy-gated), color queries (10/11).
+- OSC: title (0/1/2), cwd (7), hyperlinks (8), clipboard (52, policy-gated). Color queries (10/11) remain a documented v0.1 gap in `docs/VT-SUPPORT.md`.
 - Selection (linear, word, line) + copy/paste.
 - Tabs and multiple windows with per-tab sessions/scrollback; embedded window/taskbar icon.
 - Window resize → PTY `TIOCSWINSZ` / `ResizePseudoConsole`.
@@ -259,7 +260,7 @@ Three phases:
   (Windows/X11); macOS Option-as-Meta configured by
   `general.option_as_meta = "none" | "left" | "right" | "both"` and applied
   live. Manual CJK/dead-key pass remains in `docs/DAILY-DRIVER.md`.
- - ✅ Focus reporting: DECSET 1004 `ESC[I` / `ESC[O` wired through `au-app` focus handling; focus loss synthesizes releases for held mouse buttons before focus-out (respecting the active mouse mode and legacy/SGR encoding, rejecting scrollback-only rows) and clears drag/selection/multi-click/IME state. Tests in `au-core` (1004 toggle, alt-screen carry, RIS clear) and `au-app`; live Windows check verified focus in/out and held-button release on focus loss (via WSL pty probe); Linux/macOS manual pass remains in `docs/DAILY-DRIVER.md`.
+- ✅ Focus reporting: DECSET 1004 `ESC[I` / `ESC[O` wired through `au-app` focus handling; focus loss synthesizes releases for held mouse buttons before focus-out (respecting the active mouse mode and legacy/SGR encoding, rejecting scrollback-only rows) and clears drag/selection/multi-click/IME state. Tests in `au-core` (1004 toggle, alt-screen carry, RIS clear) and `au-app`; live Windows check verified focus in/out and held-button release on focus loss (via WSL pty probe); Linux/macOS manual pass remains in `docs/DAILY-DRIVER.md`.
 - ✅ Tabs + multiple windows: `App` keeps app-wide config/clipboard and owns a `WindowState` per `WindowId`; each window owns a `Renderer`, active tab index and one or more `Tab`s. A tab bundles its own terminal, scrollback, shell session and bounded output receiver, pending exit status and OSC 52 prompt; pty output events carry a `SessionId` so background tabs keep draining while another tab is visible. Closing a tab drops its receiver before its session to unblock the reader; closing the last tab closes the window and the last window exits. The renderer reserves one text row for a tab bar with equal-width segments showing index/title, active highlight and bold label, clipped titles and shared atlas eviction; `Renderer::tab_at` maps clicks to tabs. Shortcuts: new/close tab, next/previous tab (keyboard cycle, page keys, macOS bracket chords), new window; clicking a tab switches. Resize/font/scale updates every tab and pty; IME overlay/candidate area and prompts are scoped to the active tab and cleared on switch/prompt. Unit tests cover tab geometry/hit testing, shortcut recognition, tab title precedence, index cycling/close, per-tab drain/EOF; live Windows pass verified tab bar rendering, new/switch/close tabs with preserved independent output, new window, closing the last tab/window and process exit. Tab-bar mouse click and Linux/macOS manual checks remain in `docs/DAILY-DRIVER.md`.
 - ✅ X11 clipboard selection: `au-app` wraps arboard's Linux `CLIPBOARD`/`PRIMARY` selections; OSC 52 `p`/`s` write/query `PRIMARY`, `c` stays on `CLIPBOARD` (non-X11 hosts keep the clipboard fallback). Releasing a left-button selection mirrors it to `PRIMARY`; middle-click pastes `PRIMARY` with normal bracketed-paste handling when mouse reporting is off, and remains an application mouse event when reporting is on. Tests cover target routing and gesture gating; Linux/X11 manual pass remains in `docs/DAILY-DRIVER.md`.
 - ✅ Wayland fractional scaling: `au-app` consumes winit's fractional scale factors and physical `inner_size`, re-measures fonts at `base * scale` (including exact 125%/150%/175% sizes), syncs the wgpu surface and grid/PTY immediately from both `ScaleFactorChanged` and `Resized`, and invalidates the cached IME cursor rectangle on scale changes. Winit supplies the Wayland `wp_fractional_scale_v1`/`wp_viewport` sizing; glyph atlases are evicted on scale change. Unit tests cover fractional font scaling/clamping and layout invalidation; live Wayland visual pass remains in `docs/DAILY-DRIVER.md`.
@@ -267,7 +268,30 @@ Three phases:
 - **Exit:** bug list from real usage on all three OSes burned down; no known crashes.
 
 ### M7 — Quality & distribution (v0.1 release)
-- `vttest` + `esctest` pass (documented exceptions); cargo-fuzz target for the parser runs clean.
+- ✅ Parser fuzzing target: `fuzz/fuzz_targets/parser.rs` drives arbitrary
+  bytes through random grid sizes (1×1–120×40), scrollback caps, input
+  chunking and a mid-run resize, then asserts bounded scrollback and
+  in-range cursor state while touching responses, title/cwd, viewport, dump
+  and selection snapshots. Local run: 28,236 executions in 25 s (~1,045
+  exec/s, peak RSS ~444 MB), no crashes or artifacts. Nightly GitHub Actions
+  workflow added (`.github/workflows/fuzz.yml`; not yet observed in CI).
+- ✅ Conformance baseline and core compatibility fixes (2026-12-25, ADR 0022):
+  fixed ED 3 scrollback-only clear, DECSTR soft reset, DECRQCRA replies, REP,
+  ANSI IRM/LNM, xterm 1048 save/restore, DECID, alternate-screen
+  47/1047/1049 cursor/clear semantics, origin-mode DSR reports, HPR, DECALN
+  margin reset, OSC 0/1/2 window/icon titles and xterm window-op size/title
+  reports plus push/pop title pairs. Added unit tests and
+  `conformance-editing.vtt` fixture/snapshot. Baseline recorded in
+  `docs/VT-SUPPORT.md`: esctest2 (`--expected-terminal=xterm
+  --xterm-checksum=334`) 294 passed, 40 known bugs, 306 failed; vttest 2.7
+  menus 1–4, 6, 8–10 exercised (DA2/DECREQTPARM report exceptions; menus
+  5/7/11/12 not run).
+- ◐ Remaining conformance gaps before calling this point complete: close
+  feasible unsupported families documented in `docs/VT-SUPPORT.md`
+  (left/right margins and margin-aware edits, selective protection and
+  rectangular ops, OSC 4/5/10/11/12 colors and SGR reporting,
+  DECRQSS/DECRQM/DECREQTPARM/DA2/XTSAVE, other xterm extensions) and perform
+  the live/visual vttest review.
 - Criterion benchmarks for parser throughput and grid ops; perf targets met.
 - Packaging: `cargo-dist` release binaries, Homebrew tap, winget/scoop manifest, `.deb`/`.rpm`/AUR via cargo-deb/cargo-rpm; platform icon assets (Windows `.ico` resource, macOS `.icns` bundle, Linux `.desktop` icons) derived from `assets/icon.svg`/`icon-256.png`.
 - **Exit:** signed release artifacts for Windows (x64/arm64), Linux (x64/arm64), macOS (x64/arm64) published from CI.
@@ -279,8 +303,8 @@ Three phases:
 - **Unit tests** per module (grid ops, parser actions, key encoding, config parsing).
 - **Golden fixture tests** in `au-core`: `input bytes → expected grid snapshot` (insta snapshots, regenerate with `UPDATE_SNAPSHOTS=1`).
 - **Property tests** (`proptest`): arbitrary byte streams never panic; grid invariants (row width constant, wide-char pairs, scrollback cap respected).
-- **Fuzzing** (`cargo-fuzz`): parser + terminal state machine target; run in CI nightly.
-- **Conformance**: `vttest` and `esctest` run manually in a real session, results recorded in `docs/VT-SUPPORT.md`.
+- **Fuzzing** (`cargo-fuzz`): `fuzz/` crate has a `parser` target covering random grids, chunking, scrollback caps, resize and read-only snapshot invariants; `.github/workflows/fuzz.yml` runs it nightly with a 300 s budget.
+- **Conformance**: local esctest2/vttest baselines run through an 80×24 PTY harness and are recorded in `docs/VT-SUPPORT.md`; live visual review in a desktop session remains a manual release check.
 - **Integration tests**: spawn real shells (`cmd.exe`, `sh`, `zsh`) in `au-pty` and assert round-trip output; `#[cfg]`-gated per OS.
 - **Renderer tests**: atlas/layout math unit-tested on CPU; optional GPU golden-image tests on CI with a software adapter (lavapipe).
 - **Manual checklist** per OS (`docs/DAILY-DRIVER.md`) for input/IME/clipboard/DPI before each release.
@@ -331,6 +355,7 @@ All resolved:
 8. **License**: MIT OR Apache-2.0.
 9. **Fonts**: system fonts with per-OS defaults; user override via config.
 10. **App icon**: embed `assets/icon-256.png` with `png` and attach it as each window's `winit` icon (plus Windows taskbar icon); packaging icon formats (`.ico`, `.icns`, `.desktop`) remain M7 work.
+11. **Conformance/fuzzing**: `cargo-fuzz` parser target + nightly workflow (ADR 0022); esctest2/vttest baselines are recorded with documented exceptions in `docs/VT-SUPPORT.md` rather than claiming full xterm/VT420 conformance.
 
 ---
 

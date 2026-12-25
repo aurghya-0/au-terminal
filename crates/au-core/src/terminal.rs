@@ -52,6 +52,12 @@ pub struct Terminal {
     /// Printable text accumulated until it can be split into grapheme
     /// clusters and written to the active screen.
     pending: String,
+    /// Last grapheme written, repeated by `REP` (`CSI Ps b`).
+    last_grapheme: String,
+    /// Icon label (OSC 0/1); reported by xterm window operations.
+    icon_title: String,
+    /// Saved title pairs for xterm push/pop title operations.
+    title_stack: Vec<TitleStackEntry>,
     /// Lines scrolled back from the live bottom of the primary screen.
     scroll_offset: usize,
     /// Active text selection in history coordinates.
@@ -73,6 +79,9 @@ impl Terminal {
             cwd: None,
             responses: Vec::new(),
             pending: String::new(),
+            last_grapheme: String::new(),
+            icon_title: String::new(),
+            title_stack: Vec::new(),
             scroll_offset: 0,
             selection: None,
             clipboard_requests: Vec::new(),
@@ -105,11 +114,26 @@ impl Terminal {
         let mut pending = std::mem::take(&mut self.pending);
         let autowrap = self.active().modes().autowrap;
         for cluster in pending.graphemes(true) {
+            self.last_grapheme.clear();
+            self.last_grapheme.push_str(cluster);
             let scrolled = self.active_mut().put_cluster(cluster, autowrap);
             self.after_scroll(scrolled);
         }
         pending.clear();
         self.pending = pending;
+    }
+
+    /// Repeats the last grapheme cluster (`REP`, `CSI Ps b`).
+    fn repeat_last(&mut self, count: u16) {
+        if self.last_grapheme.is_empty() {
+            return;
+        }
+        let cluster = self.last_grapheme.clone();
+        let autowrap = self.active().modes().autowrap;
+        for _ in 0..count.max(1) {
+            let scrolled = self.active_mut().put_cluster(&cluster, autowrap);
+            self.after_scroll(scrolled);
+        }
     }
 
     /// The screen currently displayed (what renderers read).
@@ -130,6 +154,11 @@ impl Terminal {
     /// Window title from OSC 0/2.
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Icon label from OSC 0/1 (used by the xterm icon-title queries).
+    pub fn icon_title(&self) -> &str {
+        &self.icon_title
     }
 
     /// Working directory reported by the shell via OSC 7.
@@ -445,10 +474,11 @@ impl Terminal {
         }
     }
 
-    /// Copies terminal-global state (modes, pen) between screens.
+    /// Copies terminal-global state (modes, pen, cursor) between screens.
     fn carry_state(from: &Screen, to: &mut Screen) {
         *to.modes_mut() = *from.modes();
         *to.pen_mut() = from.pen().clone();
+        to.copy_cursor_from(from);
     }
 
     fn enter_alternate(&mut self, clear: bool, save_cursor: bool) {
@@ -468,7 +498,7 @@ impl Terminal {
         self.scroll_offset = 0;
     }
 
-    fn leave_alternate(&mut self, restore_cursor: bool) {
+    fn leave_alternate(&mut self, restore_cursor: bool, clear: bool) {
         if self.active == WhichScreen::Primary {
             return;
         }
@@ -480,13 +510,8 @@ impl Terminal {
         if restore_cursor {
             self.primary.restore_cursor();
         }
-    }
-
-    fn set_alternate(&mut self, enable: bool, clear: bool, save_cursor: bool) {
-        if enable {
-            self.enter_alternate(clear, save_cursor);
-        } else {
-            self.leave_alternate(save_cursor);
+        if clear {
+            self.alternate.clear();
         }
     }
 
@@ -498,9 +523,12 @@ impl Terminal {
         self.active = WhichScreen::Primary;
         self.scrollback.clear();
         self.title.clear();
+        self.icon_title.clear();
+        self.title_stack.clear();
         self.cwd = None;
         self.responses.clear();
         self.pending.clear();
+        self.last_grapheme.clear();
         self.scroll_offset = 0;
         self.selection = None;
         self.clipboard_requests.clear();
@@ -517,11 +545,136 @@ impl Terminal {
             5 => self.responses.extend_from_slice(b"\x1b[0n"),
             6 => {
                 let cursor = self.active().cursor();
-                self.responses.extend_from_slice(
-                    format!("\x1b[{};{}R", cursor.row + 1, cursor.col + 1).as_bytes(),
-                );
+                let (row, col) = if self.active().modes().origin {
+                    let top = self.active().scroll_region().0;
+                    (cursor.row.saturating_sub(top), cursor.col)
+                } else {
+                    (cursor.row, cursor.col)
+                };
+                self.responses
+                    .extend_from_slice(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
             }
             _ => {}
+        }
+    }
+
+    /// Soft terminal reset (`DECSTR`).
+    fn soft_reset(&mut self) {
+        self.active_mut().soft_reset();
+    }
+
+    /// Answers `DECRQCRA` (`CSI Pid ; Pp ; Pt ; Pl ; Pb ; Pr * y`) with the
+    /// 16-bit sum of the character codes in the inclusive rectangle.
+    fn report_checksum(&mut self, values: &[&[u16]]) {
+        let nth = |index: usize, default: u16| -> u16 {
+            values
+                .get(index)
+                .and_then(|group| group.first())
+                .copied()
+                .unwrap_or(default)
+        };
+        let id = nth(0, 0);
+        let rows = self.active().rows();
+        let cols = self.active().cols();
+        let top = nth(2, 1).saturating_sub(1).min(rows.saturating_sub(1));
+        let left = nth(3, 1).saturating_sub(1).min(cols.saturating_sub(1));
+        let bottom = nth(4, rows)
+            .saturating_sub(1)
+            .clamp(top, rows.saturating_sub(1));
+        let right = nth(5, cols)
+            .saturating_sub(1)
+            .clamp(left, cols.saturating_sub(1));
+        let mut checksum: u32 = 0;
+        for row in top..=bottom {
+            let cells = self.active().row_cells(row);
+            for cell in &cells[usize::from(left)..=usize::from(right)] {
+                if !cell.wide_tail {
+                    checksum = checksum.wrapping_add(u32::from(cell.ch as u16));
+                }
+            }
+        }
+        self.responses
+            .extend_from_slice(format!("\x1bP{id}!~{:04X}\x1b\\", checksum & 0xffff).as_bytes());
+    }
+
+    /// Answers the xterm window operations that only need terminal state.
+    ///
+    /// Pixel geometry and window position/state belong to the windowing
+    /// layer, so those operations are deliberately ignored here.
+    fn window_op(&mut self, values: &[&[u16]]) {
+        let op = values
+            .first()
+            .and_then(|group| group.first())
+            .copied()
+            .unwrap_or(0);
+        let sub = values
+            .get(1)
+            .and_then(|group| group.first())
+            .copied()
+            .unwrap_or(0);
+        let rows = self.active().rows();
+        let cols = self.active().cols();
+        match op {
+            // Report text-area size (18) and screen size (19) in characters.
+            18 => self
+                .responses
+                .extend_from_slice(format!("\x1b[8;{rows};{cols}t").as_bytes()),
+            19 => self
+                .responses
+                .extend_from_slice(format!("\x1b[9;{rows};{cols}t").as_bytes()),
+            // Report icon label (20) and window title (21) as OSC strings.
+            20 => {
+                self.responses.extend_from_slice(b"\x1b]L");
+                self.responses.extend_from_slice(self.icon_title.as_bytes());
+                self.responses.extend_from_slice(b"\x1b\\");
+            }
+            21 => {
+                self.responses.extend_from_slice(b"\x1b]l");
+                self.responses.extend_from_slice(self.title.as_bytes());
+                self.responses.extend_from_slice(b"\x1b\\");
+            }
+            // Push/pop icon and window title pairs (22/23).
+            22 => {
+                let entry = match sub {
+                    1 => TitleStackEntry {
+                        window: None,
+                        icon: Some(self.icon_title.clone()),
+                    },
+                    2 => TitleStackEntry {
+                        window: Some(self.title.clone()),
+                        icon: None,
+                    },
+                    _ => TitleStackEntry {
+                        window: Some(self.title.clone()),
+                        icon: Some(self.icon_title.clone()),
+                    },
+                };
+                if self.title_stack.len() >= 16 {
+                    self.title_stack.remove(0);
+                }
+                self.title_stack.push(entry);
+            }
+            23 => self.pop_titles(sub),
+            _ => {}
+        }
+    }
+
+    /// Pops titles pushed by `CSI 22 t`; `sub` 0 both, 1 icon, 2 window.
+    fn pop_titles(&mut self, sub: u16) {
+        let mut want_window = sub != 1;
+        let mut want_icon = sub != 2;
+        while (want_window || want_icon) && !self.title_stack.is_empty() {
+            let Some(entry) = self.title_stack.pop() else {
+                break;
+            };
+            if want_window && let Some(window) = entry.window {
+                self.title = window;
+                want_window = false;
+            }
+            if want_icon && let Some(icon) = entry.icon {
+                self.icon_title = icon;
+                want_icon = false;
+            }
         }
     }
 
@@ -584,7 +737,11 @@ impl Terminal {
         for group in values {
             let mode = group.first().copied().unwrap_or(0);
             if private != Some(b'?') {
-                // ANSI modes (insert mode, linefeed mode) are not tracked yet.
+                match mode {
+                    4 => self.active_mut().modes_mut().insert_mode = enable,
+                    20 => self.active_mut().modes_mut().linefeed_mode = enable,
+                    _ => {}
+                }
                 continue;
             }
             match mode {
@@ -607,13 +764,39 @@ impl Terminal {
                     self.active_mut().modes_mut().cursor_visible = enable;
                     self.active_mut().touch_cursor();
                 }
-                47 | 1047 => self.set_alternate(enable, true, false),
+                47 => {
+                    if enable {
+                        self.enter_alternate(false, false);
+                    } else {
+                        self.leave_alternate(false, false);
+                    }
+                }
+                1047 => {
+                    if enable {
+                        self.enter_alternate(false, false);
+                    } else {
+                        self.leave_alternate(false, true);
+                    }
+                }
                 1000 => self.set_mouse(MouseMode::Press, enable),
                 1002 => self.set_mouse(MouseMode::Drag, enable),
                 1003 => self.set_mouse(MouseMode::Motion, enable),
                 1004 => self.active_mut().modes_mut().focus_events = enable,
                 1006 => self.active_mut().modes_mut().mouse_sgr = enable,
-                1049 => self.set_alternate(enable, true, true),
+                1048 => {
+                    if enable {
+                        self.active_mut().save_cursor();
+                    } else {
+                        self.active_mut().restore_cursor();
+                    }
+                }
+                1049 => {
+                    if enable {
+                        self.enter_alternate(true, true);
+                    } else {
+                        self.leave_alternate(true, true);
+                    }
+                }
                 2004 => self.active_mut().modes_mut().bracketed_paste = enable,
                 _ => {}
             }
@@ -637,6 +820,13 @@ fn reset_pen(pen: &mut Pen) {
     let link = pen.link.take();
     *pen = Pen::default();
     pen.link = link;
+}
+
+/// One pushed icon/window title pair.
+#[derive(Debug)]
+struct TitleStackEntry {
+    window: Option<String>,
+    icon: Option<String>,
 }
 
 /// Extracts the `id=` parameter from an OSC 8 parameter string, bounded in
@@ -759,6 +949,9 @@ impl Perform for Terminal {
             0x0A..=0x0C => {
                 let scrolled = self.active_mut().line_feed();
                 self.after_scroll(scrolled);
+                if self.active().modes().linefeed_mode {
+                    self.active_mut().carriage_return();
+                }
             }
             0x0D => self.active_mut().carriage_return(),
             // SO/SI switch between the G1 and G0 charsets.
@@ -790,7 +983,7 @@ impl Perform for Terminal {
         match action {
             'A' => self.active_mut().move_up(count(0)),
             'B' | 'e' => self.active_mut().move_down(count(0)),
-            'C' => self.active_mut().move_right(count(0)),
+            'C' | 'a' => self.active_mut().move_right(count(0)),
             'D' => self.active_mut().move_left(count(0)),
             'E' => {
                 self.active_mut().move_down(count(0));
@@ -810,10 +1003,10 @@ impl Perform for Terminal {
             }
             'H' | 'f' => {
                 let origin = self.active().modes().origin;
-                let top = self.active().scroll_region().0;
                 let mut row = count(0) - 1;
                 if origin {
-                    row = row.saturating_add(top);
+                    let (top, bottom) = self.active().scroll_region();
+                    row = top.saturating_add(row).min(bottom);
                 }
                 self.active_mut().goto(row, count(1) - 1);
             }
@@ -838,6 +1031,7 @@ impl Perform for Terminal {
             'X' => self.active_mut().erase_chars(count(0)),
             '@' => self.active_mut().insert_chars(count(0)),
             'P' => self.active_mut().delete_chars(count(0)),
+            'b' => self.repeat_last(count(0)),
             'L' => self.active_mut().insert_lines(count(0)),
             'M' => self.active_mut().delete_lines(count(0)),
             'S' => {
@@ -863,7 +1057,12 @@ impl Perform for Terminal {
                 _ => self.active_mut().clear_tab_stop(),
             },
             'n' => self.device_status(raw(0)),
-            'c' if private.is_none() => self.responses.extend_from_slice(b"\x1b[?6c"),
+            'p' if private == Some(b'!') => self.soft_reset(),
+            'y' if private == Some(b'*') => self.report_checksum(&values),
+            'c' if private.is_none() || private == Some(b'?') => {
+                self.responses.extend_from_slice(b"\x1b[?6c");
+            }
+            't' if private.is_none() => self.window_op(&values),
             _ => {}
         }
     }
@@ -887,6 +1086,7 @@ impl Perform for Terminal {
             }
             (None, b'H') => self.active_mut().set_tab_stop(),
             (None, b'M') => self.active_mut().reverse_index(),
+            (None, b'Z') => self.responses.extend_from_slice(b"\x1b[?6c"),
             (None, b'c') => self.reset(),
             (Some(b'#'), b'8') => self.alignment_test(),
             (Some(b'('), designator) => self.active_mut().designate_charset(0, designator),
@@ -901,13 +1101,18 @@ impl Perform for Terminal {
             return;
         };
         match *kind {
-            b"0" | b"2" => {
+            b"0" | b"1" | b"2" => {
                 let title = rest
                     .iter()
                     .map(|part| String::from_utf8_lossy(part))
                     .collect::<Vec<_>>()
                     .join(";");
-                self.title = title;
+                if *kind != b"2" {
+                    self.icon_title = title.clone();
+                }
+                if *kind != b"1" {
+                    self.title = title;
+                }
             }
             b"7" => {
                 // OSC 7 is `file://host/path`.
@@ -1059,6 +1264,7 @@ mod tests {
         let mut terminal = Terminal::new(10, 2, 10);
         terminal.advance(b"\x1b]0;my title\x07\x1b]7;file://host/tmp\x07");
         assert_eq!(terminal.title(), "my title");
+        assert_eq!(terminal.icon_title(), "my title");
         assert_eq!(terminal.cwd(), Some("file://host/tmp"));
     }
 
@@ -1069,6 +1275,79 @@ mod tests {
         assert_eq!(terminal.responses(), b"\x1b[3;4R");
         terminal.clear_responses();
         assert_eq!(terminal.responses(), b"");
+    }
+
+    #[test]
+    fn window_size_reports_queue_responses() {
+        let mut terminal = Terminal::new(80, 24, 0);
+        terminal.advance(b"\x1b[18t");
+        assert_eq!(terminal.responses(), b"\x1b[8;24;80t");
+        terminal.clear_responses();
+        terminal.advance(b"\x1b[19t");
+        assert_eq!(terminal.responses(), b"\x1b[9;24;80t");
+        terminal.clear_responses();
+        terminal.resize(100, 30);
+        terminal.advance(b"\x1b[18t");
+        assert_eq!(terminal.responses(), b"\x1b[8;30;100t");
+    }
+
+    #[test]
+    fn window_title_report_queues_osc_response() {
+        let mut terminal = Terminal::new(10, 2, 0);
+        terminal.advance(b"\x1b]2;hello\x07\x1b[21t");
+        assert_eq!(terminal.responses(), b"\x1b]lhello\x1b\\");
+        terminal.clear_responses();
+        terminal.advance(b"\x1b]1;icon\x07\x1b[20t");
+        assert_eq!(terminal.responses(), b"\x1b]Licon\x1b\\");
+        terminal.clear_responses();
+        terminal.advance(b"\x1bc\x1b[21t");
+        assert_eq!(terminal.responses(), b"\x1b]l\x1b\\");
+    }
+
+    #[test]
+    fn title_stack_push_and_pop() {
+        let mut terminal = Terminal::new(10, 2, 0);
+        terminal.advance(b"\x1b]0;both\x07\x1b[22;0t\x1b]2;w\x07\x1b]1;i\x07\x1b[23;0t");
+        assert_eq!(terminal.title(), "both");
+        assert_eq!(terminal.icon_title(), "both");
+        terminal.advance(b"\x1b]2;win\x07\x1b[22;2t\x1b]1;ic\x07\x1b[22;1t\x1b[23;0t");
+        assert_eq!(terminal.title(), "win");
+        assert_eq!(terminal.icon_title(), "ic");
+    }
+
+    #[test]
+    fn soft_reset_restores_defaults_without_moving_cursor() {
+        let mut terminal = Terminal::new(20, 10, 0);
+        terminal.advance(b"\x1b[3;4H\x1b[2;5r\x1b[?6h\x1b[1;31m\x1b[5;6H\x1b[!p");
+        assert_eq!(terminal.active().scroll_region(), (0, 9));
+        let cursor = terminal.active().cursor();
+        assert_eq!((cursor.row, cursor.col), (4, 5));
+        terminal.advance(b"\x1b[6n");
+        assert_eq!(terminal.responses(), b"\x1b[5;6R");
+    }
+
+    #[test]
+    fn origin_mode_reports_relative_cursor_position() {
+        let mut terminal = Terminal::new(20, 12, 0);
+        terminal.advance(b"\x1b[6;11r\x1b[?6h\x1b[2;3H\x1b[6n");
+        assert_eq!(terminal.responses(), b"\x1b[2;3R");
+        terminal.clear_responses();
+        terminal.advance(b"\x1b[99;99H\x1b[6n");
+        assert_eq!(terminal.responses(), b"\x1b[6;20R");
+    }
+
+    #[test]
+    fn rectangle_checksum_reports_cell_sum() {
+        let mut terminal = Terminal::new(20, 5, 0);
+        terminal.advance(b"\x1b[2;3Hhello\x1b[1;1H\x1bP0!~0065\x1b\\\x1b[1;1H");
+        terminal.clear_responses();
+        // Cell (row 2, col 3) is 'h' (0x68); a 1x1 rectangle reports it.
+        terminal.advance(b"\x1b[7;;2;3;2;3*y");
+        assert_eq!(terminal.responses(), b"\x1bP7!~0068\x1b\\");
+        terminal.clear_responses();
+        // A blank cell reports a space (0x20).
+        terminal.advance(b"\x1b[9;;1;1;1;1*y");
+        assert_eq!(terminal.responses(), b"\x1bP9!~0020\x1b\\");
     }
 
     #[test]
@@ -1255,6 +1534,17 @@ mod tests {
         // so "d" on row 4 stays put.
         let dump = run("a\r\nb\r\nc\r\nd\x1b[2;3r\x1b[3;1H\n", 3, 4);
         assert_eq!(dump, "a\nc\n\nd\ncursor: 2;0\n");
+    }
+
+    #[test]
+    fn dec_identification_and_1048_cursor_restore() {
+        let mut terminal = Terminal::new(10, 3, 0);
+        terminal.advance(b"\x1bZ");
+        assert_eq!(terminal.responses(), b"\x1b[?6c");
+        terminal.clear_responses();
+        terminal.advance(b"\x1b[2;3H\x1b[?1048h\x1b[1;1H\x1b[?1048l");
+        assert_eq!(terminal.screen().cursor().row, 1);
+        assert_eq!(terminal.screen().cursor().col, 2);
     }
 
     #[test]
