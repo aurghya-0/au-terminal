@@ -17,7 +17,7 @@ A fast, correct, cross-platform terminal emulator written in Rust, targeting **W
 ### Non-goals (initially)
 - Multiplexing across machines (that's tmux/mosh's job).
 - GPU effects (blur, shaders), GUI chrome beyond what a terminal needs.
-- Splits/panes and tabs in v0.1 (tabs planned for v1.0; splits later).
+- Splits/panes in v0.1 (planned later); tabs landed in M6.
 - Image protocols (sixel, kitty graphics) before v1.0.
 
 ### Success criteria for v0.1
@@ -79,7 +79,7 @@ au-terminal/
 │   └── DECISIONS.md            # ADR-style decision log
 ├── crates/
 │   ├── au/                     # binary crate: CLI, config loading, app bootstrap
-│   ├── au-app/                 # winit integration, event dispatch, clipboard/hyperlink adapters
+│   ├── au-app/                 # winit integration, multi-window/tab management, event dispatch, clipboard/hyperlink/icon adapters
 │   ├── au-core/                # PURE terminal state: grid, screens, scrollback, viewport, modes, selection, OSC 8/52
 │   ├── au-pty/                 # PTY + child-process management (Unix / ConPTY)
 │   ├── au-render/              # wgpu renderer, glyph atlas, damage tracking, selection overlay
@@ -118,7 +118,7 @@ au-core   → (no IO, no platform deps, no threads)
 | Config | TOML + `serde`, hot reload via `notify` | Human-friendly, Rust-native. |
 | Clipboard | `arboard` text clipboard and X11 `PRIMARY` selection (`au-app` adapter) + OSC 52 gated by a policy (`allow` / `deny` / `ask`; M4 default is `deny` with `--allow-osc52`, M5 moves it to config) |
 | Error handling | `thiserror` in libraries, `anyhow` at binary edges | Typed errors where they matter, ergonomics where they don't. |
-| Logging | `tracing` + `tracing-subscriber`, file + `--log-level` | No `println!` in library code. |
+| Logging | `tracing` with a minimal stderr subscriber, `--log-level` / `--trace` | No `println!` in library code. |
 
 All third-party dependencies must be **MIT / Apache-2.0 / BSD / ISC** licensed. No GPL.
 
@@ -136,13 +136,13 @@ All third-party dependencies must be **MIT / Apache-2.0 / BSD / ISC** licensed. 
 - Mouse reporting: 1000/1002/1003 with SGR (1006) encoding.
 - OSC: title (0/2), cwd (7), hyperlinks (8), clipboard (52, policy-gated), color queries (10/11).
 - Selection (linear, word, line) + copy/paste.
+- Tabs and multiple windows with per-tab sessions/scrollback; embedded window/taskbar icon.
 - Window resize → PTY `TIOCSWINSZ` / `ResizePseudoConsole`.
 
 ### v1.0
 - Kitty keyboard protocol (`CSI u`) + `modifyOtherKeys`.
 - Synchronized output (`DECSET 2026`).
 - Shell integration (OSC 133 marks, OSC 7 cwd tracking, command status in UI).
-- Tabs, multiple windows, session scrollback per tab (landed in M6).
 - Themes (bundled + custom), font/ligature configuration.
 - Hyperlink safety prompt before opening (basic hover pointer + `Ctrl`/`Cmd`+click launch with scheme allow-list landed in M4).
 - Accessibility basics (screen reader output is a stretch goal).
@@ -162,9 +162,11 @@ All third-party dependencies must be **MIT / Apache-2.0 / BSD / ISC** licensed. 
 - Child process trees must be killed with a **job object**, not just the direct child.
 - Windows ARM64 is a first-class target (dev machine is ARM64).
 - High-DPI: per-monitor DPI awareness.
+- Runtime window/taskbar icon is embedded from `assets/icon-256.png`; executable `.ico` resource is M7 packaging.
 
 ### Linux
 - X11 and Wayland (winit handles both). Wayland clipboard/selection needs care.
+- Runtime window icon works under X11; Wayland ignores client window icons (desktop-entry icon is M7 packaging).
 - Default shell from `$SHELL`, fallback `/bin/sh`.
 - Font discovery via fontdb/`fontconfig` paths; respect `XDG_CONFIG_HOME`.
 - Fractional scaling on Wayland is the main rendering risk.
@@ -173,7 +175,8 @@ All third-party dependencies must be **MIT / Apache-2.0 / BSD / ISC** licensed. 
 - AppKit integration through winit; menu bar basics (Quit, Copy/Paste, New Tab later).
 - Default shell from `$SHELL` (`/bin/zsh`); respect `~/.config/au/` and `~/Library/Application Support/au/`.
 - Notarization + code signing needed for distribution (Apple Developer account required).
-- Option-as-Meta behavior needs a config option.
+- Option-as-Meta behavior is configured by `general.option_as_meta`.
+- Runtime window icon is ignored by AppKit; bundle `.icns` icon is M7 packaging.
 
 ---
 
@@ -243,7 +246,7 @@ Three phases:
   and non-fatal. Fixed constants (960×640 initial window, 500 ms multi-click
   window, 530 ms blink phase) remain documented in the README.
 
-### M6 — Platform hardening + tabs (in progress)
+### M6 — Platform hardening + tabs (implementation complete; manual OS passes pending)
 - ✅ ConPTY edge cases: resize during the alternate screen (child sees the
   new size, repaint stays consistent, primary screen restored), signed 32-bit
   exit codes, trailing output drained after closing the pseudoconsole, and
@@ -260,13 +263,13 @@ Three phases:
 - ✅ Tabs + multiple windows: `App` keeps app-wide config/clipboard and owns a `WindowState` per `WindowId`; each window owns a `Renderer`, active tab index and one or more `Tab`s. A tab bundles its own terminal, scrollback, shell session and bounded output receiver, pending exit status and OSC 52 prompt; pty output events carry a `SessionId` so background tabs keep draining while another tab is visible. Closing a tab drops its receiver before its session to unblock the reader; closing the last tab closes the window and the last window exits. The renderer reserves one text row for a tab bar with equal-width segments showing index/title, active highlight and bold label, clipped titles and shared atlas eviction; `Renderer::tab_at` maps clicks to tabs. Shortcuts: new/close tab, next/previous tab (keyboard cycle, page keys, macOS bracket chords), new window; clicking a tab switches. Resize/font/scale updates every tab and pty; IME overlay/candidate area and prompts are scoped to the active tab and cleared on switch/prompt. Unit tests cover tab geometry/hit testing, shortcut recognition, tab title precedence, index cycling/close, per-tab drain/EOF; live Windows pass verified tab bar rendering, new/switch/close tabs with preserved independent output, new window, closing the last tab/window and process exit. Tab-bar mouse click and Linux/macOS manual checks remain in `docs/DAILY-DRIVER.md`.
 - ✅ X11 clipboard selection: `au-app` wraps arboard's Linux `CLIPBOARD`/`PRIMARY` selections; OSC 52 `p`/`s` write/query `PRIMARY`, `c` stays on `CLIPBOARD` (non-X11 hosts keep the clipboard fallback). Releasing a left-button selection mirrors it to `PRIMARY`; middle-click pastes `PRIMARY` with normal bracketed-paste handling when mouse reporting is off, and remains an application mouse event when reporting is on. Tests cover target routing and gesture gating; Linux/X11 manual pass remains in `docs/DAILY-DRIVER.md`.
 - ✅ Wayland fractional scaling: `au-app` consumes winit's fractional scale factors and physical `inner_size`, re-measures fonts at `base * scale` (including exact 125%/150%/175% sizes), syncs the wgpu surface and grid/PTY immediately from both `ScaleFactorChanged` and `Resized`, and invalidates the cached IME cursor rectangle on scale changes. Winit supplies the Wayland `wp_fractional_scale_v1`/`wp_viewport` sizing; glyph atlases are evicted on scale change. Unit tests cover fractional font scaling/clamping and layout invalidation; live Wayland visual pass remains in `docs/DAILY-DRIVER.md`.
-- ✅ App icon: `au-app` embeds `assets/icon-256.png`, decodes the 8-bit RGBA PNG once at startup and applies the resulting `winit::window::Icon` to every new window (plus the large taskbar icon on Windows). Decode/format failures warn and leave windows iconless. Desktop-entry and executable/bundle icons (`.desktop`, `.ico`, `.icns`) belong to M7 packaging.
+- ✅ App icon: `au-app` embeds `assets/icon-256.png`, decodes the 8-bit RGBA PNG once at startup and applies the resulting `winit::window::Icon` to every new window (plus the large taskbar icon on Windows). Decode/format failures warn and leave windows iconless. Unit tests cover PNG decode, RGBA validation and icon construction; a live Windows launch confirmed non-zero small and taskbar icon handles via `WM_GETICON`. Desktop-entry and executable/bundle icons (`.desktop`, `.ico`, `.icns`) belong to M7 packaging.
 - **Exit:** bug list from real usage on all three OSes burned down; no known crashes.
 
 ### M7 — Quality & distribution (v0.1 release)
 - `vttest` + `esctest` pass (documented exceptions); cargo-fuzz target for the parser runs clean.
 - Criterion benchmarks for parser throughput and grid ops; perf targets met.
-- Packaging: `cargo-dist` release binaries, Homebrew tap, winget/scoop manifest, `.deb`/`.rpm`/AUR via cargo-deb/cargo-rpm.
+- Packaging: `cargo-dist` release binaries, Homebrew tap, winget/scoop manifest, `.deb`/`.rpm`/AUR via cargo-deb/cargo-rpm; platform icon assets (Windows `.ico` resource, macOS `.icns` bundle, Linux `.desktop` icons) derived from `assets/icon.svg`/`icon-256.png`.
 - **Exit:** signed release artifacts for Windows (x64/arm64), Linux (x64/arm64), macOS (x64/arm64) published from CI.
 
 ---
@@ -305,10 +308,10 @@ Measurement: `criterion` benchmarks + a `--trace` mode logging frame timings.
 |---|---|---|
 | Bugs in our own PTY layer (fd/handle leaks, races, zombie processes) | High | Keep `au-pty` small with a narrow trait; RAII wrappers for fds/handles/job objects; integration tests spawning real shells per OS; close/kill stress tests. |
 | ConPTY quirks on Windows | High | Early M1/M3 testing on real Windows; document quirks in `docs/PLATFORMS.md`; job objects for cleanup. |
-| IME support complexity | Medium | Defer to M6; keep preedit UI isolated in `au-app`; test with real CJK IME. |
+| IME support complexity | Medium | Implemented in M6 with a renderer preedit overlay isolated in `au-app`; validate with real CJK IME per OS. |
 | `winit`/`wgpu` API churn | Medium | Pin versions; isolate in `au-app`/`au-render`; upgrade deliberately, not incidentally. |
 | Wide-char / grapheme width mismatches | Medium | Follow xterm/wezterm conventions; config override for width mode; fixture tests with CJK + emoji. |
-| Wayland fractional scaling & clipboard | Medium | Test early on real Wayland session; fall back to X11 via `WINIT_UNIX_BACKEND` if needed. |
+| Wayland fractional scaling & clipboard | Medium | Implemented (fractional scale sync, X11 primary selection); validate on real Wayland/X11 sessions; fall back to X11 via `WINIT_UNIX_BACKEND` if needed. |
 | Font fallback/shaping performance on first frame | Low–Medium | Cache shaped glyphs; measure cold start in CI benchmark. |
 | macOS signing/notarization | Medium | Get Apple Developer account before M7; set up CI secrets early. |
 | Scope creep (tabs, splits, images) | High | Strict milestone gates: v0.1 = M0–M7 only. |
@@ -322,11 +325,12 @@ All resolved:
 2. **Rendering**: `wgpu`.
 3. **PTY**: own implementation from day one (no `portable-pty`).
 4. **Windows default shell**: auto-detect (PowerShell 7 → Windows PowerShell → `cmd.exe`).
-5. **Tabs/splits**: none in v0.1; tabs in v1.0 (M6); splits later.
+5. **Tabs/splits**: tabs and multiple windows landed in M6 (v0.1); splits remain later.
 6. **Image protocols**: none before v1.0; sixel/kitty graphics later.
 7. **Name/branding**: project `au-terminal`, binary `au`.
 8. **License**: MIT OR Apache-2.0.
 9. **Fonts**: system fonts with per-OS defaults; user override via config.
+10. **App icon**: embed `assets/icon-256.png` with `png` and attach it as each window's `winit` icon (plus Windows taskbar icon); packaging icon formats (`.ico`, `.icns`, `.desktop`) remain M7 work.
 
 ---
 
