@@ -75,15 +75,16 @@ au-terminal/
 ├── docs/
 │   ├── VT-SUPPORT.md           # escape-sequence support matrix
 │   ├── PLATFORMS.md            # per-OS notes (ConPTY quirks, IME, Wayland…)
+│   ├── DAILY-DRIVER.md         # manual per-OS daily-driver checklist
 │   └── DECISIONS.md            # ADR-style decision log
 ├── crates/
 │   ├── au/                     # binary crate: CLI, config loading, app bootstrap
-│   ├── au-app/                 # winit integration, window/tab management, event dispatch
-│   ├── au-core/                # PURE terminal state: grid, screen, scrollback, modes, selection
+│   ├── au-app/                 # winit integration, event dispatch, clipboard/hyperlink adapters
+│   ├── au-core/                # PURE terminal state: grid, screens, scrollback, viewport, modes, selection, OSC 8/52
 │   ├── au-pty/                 # PTY + child-process management (Unix / ConPTY)
-│   ├── au-render/              # wgpu renderer, glyph atlas, damage tracking
+│   ├── au-render/              # wgpu renderer, glyph atlas, damage tracking, selection overlay
 │   ├── au-text/                # font discovery, shaping, metrics, fallback
-│   ├── au-input/               # key/mouse encoding (legacy + kitty keyboard protocol)
+│   ├── au-input/               # key/mouse/paste/focus encoding (legacy VT; kitty later)
 │   └── au-config/              # TOML schema, defaults, themes, hot reload
 └── .github/workflows/          # CI matrix: windows-latest, ubuntu-latest, macos-latest
 ```
@@ -115,7 +116,7 @@ au-core   → (no IO, no platform deps, no threads)
 | PTY | **Own implementation from day one**, behind a `Pty`/`Child` trait in `au-pty` | unix: `openpty` + `fork`/`exec` with `setsid`/`TIOCSCTTY` (`nix`); windows: ConPTY `CreatePseudoConsole` (`windows` crate). No `portable-pty`. Full control over handles, signals and process-tree cleanup. |
 | Async model | Threads + bounded channels (`crossbeam-channel`), no async runtime in the UI path | Simplest thing that works; tokio not needed for a terminal. |
 | Config | TOML + `serde`, hot reload via `notify` | Human-friendly, Rust-native. |
-| Clipboard | `winit` clipboard + `arboard` where needed | OSC 52 gated by a config policy (`allow` / `deny` / `ask`). |
+| Clipboard | `arboard` text clipboard (`au-app` adapter) + OSC 52 gated by a policy (`allow` / `deny` / `ask`; M4 default is `deny` with `--allow-osc52`, M5 moves it to config) |
 | Error handling | `thiserror` in libraries, `anyhow` at binary edges | Typed errors where they matter, ergonomics where they don't. |
 | Logging | `tracing` + `tracing-subscriber`, file + `--log-level` | No `println!` in library code. |
 
@@ -143,7 +144,7 @@ All third-party dependencies must be **MIT / Apache-2.0 / BSD / ISC** licensed. 
 - Shell integration (OSC 133 marks, OSC 7 cwd tracking, command status in UI).
 - Tabs, multiple windows, session scrollback per tab.
 - Themes (bundled + custom), font/ligature configuration.
-- Hyperlink click handling (open in default browser, with safety prompt).
+- Hyperlink safety prompt before opening (basic hover pointer + `Ctrl`/`Cmd`+click launch with scheme allow-list landed in M4).
 - Accessibility basics (screen reader output is a stretch goal).
 
 ### Later
@@ -206,11 +207,17 @@ Each milestone ends with a demoable/verifiable result and a short entry in `docs
 - Truecolor, underline styles, wide chars, emoji fallback.
 - **Exit:** `vim`, `htop`, `git log --color` look correct; steady 60 fps while scrolling.
 
-### M4 — Interaction
-- `au-input`: legacy key encoding + modifiers, mouse reporting, bracketed paste.
-- Selection (drag/double/triple click), copy/paste, scrollback scrolling (wheel + keys), search (stretch).
-- OSC 8 hyperlink hover/click, OSC 52 policy.
-- **Exit:** daily-driver checklist passes manually on each OS.
+### M4 — Interaction (nearly done; manual checklist pending on Linux/macOS)
+- ✅ `au-input`: legacy key encoding + modifiers, mouse reporting (1000/1002/1003,
+  legacy + SGR 1006), bracketed paste (2004), focus events (1004).
+- ✅ Selection (drag/double/triple click, `Shift`+click extend), copy/paste
+  (system clipboard + bracketed paste), scrollback viewport scrolling
+  (wheel + keys, snap-to-bottom on input/output). Search remains a stretch goal.
+- ✅ OSC 8 hyperlink storage, hover pointer and `Ctrl`/`Cmd`+click launch
+  (`http`/`https`/`mailto` only); OSC 52 requests with policy (default deny,
+  `--allow-osc52`; config policy in M5).
+- **Exit:** daily-driver checklist in `docs/DAILY-DRIVER.md` passes manually on
+  each OS (Windows partial pass recorded; Linux/macOS pending).
 
 ### M5 — Configuration & polish
 - `au-config`: TOML schema, defaults, per-platform paths, hot reload, theme files.
@@ -242,7 +249,7 @@ Each milestone ends with a demoable/verifiable result and a short entry in `docs
 - **Conformance**: `vttest` and `esctest` run manually in a real session, results recorded in `docs/VT-SUPPORT.md`.
 - **Integration tests**: spawn real shells (`cmd.exe`, `sh`, `zsh`) in `au-pty` and assert round-trip output; `#[cfg]`-gated per OS.
 - **Renderer tests**: atlas/layout math unit-tested on CPU; optional GPU golden-image tests on CI with a software adapter (lavapipe).
-- **Manual checklist** per OS for input/IME/clipboard/DPI before each release.
+- **Manual checklist** per OS (`docs/DAILY-DRIVER.md`) for input/IME/clipboard/DPI before each release.
 
 ---
 

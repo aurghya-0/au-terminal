@@ -50,14 +50,14 @@ CI runs fmt + clippy + test on Windows, Linux and macOS. Do not claim cross-plat
 
 ```
 crates/au          binary: CLI, config loading, bootstrap
-crates/au-app      winit event loop, windows/tabs, event dispatch
-crates/au-core     PURE terminal state: grid, screens, scrollback, modes, selection
+crates/au-app      winit event loop, event dispatch, clipboard/hyperlink adapters
+crates/au-core     PURE terminal state: grid, screens, scrollback, viewport, modes, selection, OSC 8/52
 crates/au-pty      PTY + child process management (our own impl: Unix, ConPTY)
-crates/au-render   wgpu renderer, glyph atlas, damage tracking
+crates/au-render   wgpu renderer, glyph atlas, damage tracking, selection overlay
 crates/au-text     font discovery, shaping, metrics, fallback
-crates/au-input    key/mouse encoding
+crates/au-input    key/mouse/paste/focus encoding (legacy VT; kitty later)
 crates/au-config   TOML config, defaults, themes, hot reload
-docs/              VT-SUPPORT.md, PLATFORMS.md, DECISIONS.md
+docs/              VT-SUPPORT.md, PLATFORMS.md, DECISIONS.md, DAILY-DRIVER.md
 ```
 
 Dependency direction is one-way:
@@ -75,7 +75,7 @@ au-core → nothing platform-specific
 ## 5. Architecture rules (non-negotiable)
 
 1. **`au-core` is pure.** No IO, no threads, no `cfg(windows)`, no winit/wgpu, no filesystem. It must be fully testable headlessly, on any host.
-2. **Platform code lives only in `au-pty`** (and small, clearly marked spots in `au-app`). Everywhere else is cross-platform. `au-pty` is our own implementation (`nix`/`libc` on Unix, `windows` crate for ConPTY) — do not pull in `portable-pty` or `winpty`.
+2. **Platform code lives only in `au-pty`** (and small, clearly marked spots in `au-app` such as the clipboard and URL-launcher adapters). Everywhere else is cross-platform. `au-pty` is our own implementation (`nix`/`libc` on Unix, `windows` crate for ConPTY) — do not pull in `portable-pty` or `winpty`.
 3. **The UI thread never blocks.** No waiting on the PTY, disk, fonts or locks in the event loop. Bounded channels + `try_recv`/drain-per-frame.
 4. **State changes go through the core API.** Renderer and app code read snapshots; they never mutate grid internals.
 5. **The renderer is read-only** over `au-core` state. It owns no terminal semantics.
@@ -94,6 +94,7 @@ au-core → nothing platform-specific
 ## 7. Testing requirements
 
 - **Every terminal behavior change needs a fixture test.** Add `crates/au-core/tests/fixtures/<name>.vtt` with input bytes and the expected grid; snapshots are checked in.
+- Interaction/copy/selection/clipboard helpers are unit-tested in `crates/au-core/tests/interaction.rs` and the owning crate (e.g. `au-app` shortcut and URI-policy tests); update `docs/DAILY-DRIVER.md` when manual OS checks change.
 - Wide chars, combining marks, alt screen and resize/reflow changes need dedicated fixtures.
 - New escape sequences: update `docs/VT-SUPPORT.md` (status: supported / partial / unsupported).
 - Parser changes must keep the `cargo fuzz` target green and add proptest cases if invariants changed.
@@ -123,8 +124,8 @@ au-core → nothing platform-specific
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass.
 - New behavior covered by tests (fixture for VT, unit test otherwise).
-- `docs/` updated when behavior or platform quirks change.
-- `plan.md` updated if scope or a decision changed (`docs/DECISIONS.md` for the rationale).
+- `docs/` updated when behavior or platform quirks change; interaction/OS-facing changes update `docs/DAILY-DRIVER.md` manual checks.
+- `plan.md` updated if scope or a decision changed (`docs/DECISIONS.md` for the rationale), and `agents.md` kept in sync with structure/test workflow changes.
 
 ## 12. Where to find things
 
@@ -132,7 +133,8 @@ au-core → nothing platform-specific
 |---|---|
 | Roadmap, milestones, perf targets | `plan.md` |
 | Supported escape sequences | `docs/VT-SUPPORT.md` |
-| OS-specific quirks (ConPTY, IME, Wayland) | `docs/PLATFORMS.md` |
+| OS-specific quirks (ConPTY, IME, Wayland, clipboard/hyperlinks) | `docs/PLATFORMS.md` |
+| Manual per-OS daily-driver checks | `docs/DAILY-DRIVER.md` |
 | Why a decision was made | `docs/DECISIONS.md` |
 | Terminal state & tests | `crates/au-core` |
 | PTY / process spawning | `crates/au-pty` |
