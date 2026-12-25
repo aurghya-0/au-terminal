@@ -363,3 +363,109 @@ unit-testable without windows or a PTY and keeps `winit` types confined to
 platform crate would leak into a pure library); encoding mouse events in
 `au-app` (rejected: harder to test and duplicates `Modes` knowledge).
 
+---
+
+## 0010: Scrollback viewport and selection live in the core
+
+**Date:** 2026-12-26 · **Milestone:** M4 (second slice)
+
+**Context:** The renderer read the active `Screen` directly, scrollback lived
+in `Terminal`, and there was no way to display history or selected text. M4
+needs scrollback browsing, linear/word/line selection with copy, and a visual
+highlight, while keeping the renderer read-only and the core headlessly
+testable.
+
+**Decision:**
+- `Terminal` owns `scroll_offset` (lines back from the live bottom, clamped to
+  the scrollback on the primary screen and forced to 0 on the alternate
+  screen) and `selection: Option<Selection>` in history coordinates (row 0 is
+  the oldest scrollback line, screen rows follow). `Selection` stores the
+  click origin, drag head and kind (`Linear`/`Word`/`Line`); word bounds are
+  whitespace-delimited and resolved dynamically so dragging extends by word or
+  line.
+- `Terminal::viewport()` returns a read-only `Viewport` snapshot: `cell(row,
+  col)` maps visible rows through the scroll offset and returns a blank cell
+  out of range, `cursor()` is hidden while scrolled back, `damage()` delegates
+  to the active screen, `selection_span(row)` resolves the highlight columns,
+  and `hyperlink(row, col)` exposes OSC 8 links. `au-render` now draws from
+  `&Terminal` via `Viewport`; the cursor-blink `last_cursor` logic is
+  unchanged.
+- Selection highlights are a translucent sRGB background quad composited over
+  each selected cell in the existing background pipeline. Scrolling, selection
+  changes and link/selection clears mark the active screen fully damaged so
+  the renderer rebuilds rows in the same frame. Selection is cleared on
+  resize/reflow, alternate-screen switches, `ED 3` and `RIS`. Scrollback
+  eviction decrements selection rows and clears the selection if its start
+  line was evicted; selection text trims trailing spaces per line and joins
+  soft-wrapped rows without a newline; selecting either half of a wide glyph
+  widens the range to the whole pair.
+- Output (`Terminal::advance` with non-empty bytes) snaps the view to the
+  bottom. `au-app` also snaps on user input (`write_input`), but not on focus
+  or query replies. Wheel events scroll history only while mouse reporting is
+  off; `PageUp`/`PageDown` scroll a page, `Shift`+arrows one line and
+  `Shift+Home`/`Shift+End` jump to the ends when the primary screen is active.
+  Mouse reporting consumes wheel/keys as before.
+
+**Why:** History row coordinates keep a selection attached to the same cells
+while scrolling or as new lines arrive, and keep viewport/selection logic in
+one pure crate with unit tests. Full-screen row rebuild on scroll/selection
+matches the existing replay path (measured ~59 fps worst-case full-screen
+scroll) and is simpler than per-row selection damage.
+
+**Alternatives:** storing viewport offset/selection in `au-app` (rejected:
+renderer would need scrollback access and core behavior would be untestable
+without a window); incremental per-row selection damage (deferred; extra
+bookkeeping with little gain on the current swapchain replay path); selecting
+on click while an app uses mouse reporting (deferred; needs a platform
+override modifier such as Shift).
+
+---
+
+## 0011: Clipboard policy, OSC 8 storage and hyperlink launching
+
+**Date:** 2026-12-26 · **Milestone:** M4 (second slice)
+
+**Context:** Copy/paste needs a system clipboard (`arboard`; winit 0.30 has no
+clipboard API), OSC 52 must be policy-gated so untrusted output cannot read or
+replace the clipboard, and OSC 8 links need per-cell storage, hover feedback
+and an OS launcher.
+
+**Decision:**
+- `Cell` carries an optional shared `Link = Rc<Hyperlink>` (`uri` + optional
+  `id`) copied from the pen. OSC 8 with an empty URI closes the link; SGR
+  resets preserve it; the link travels with cells through reflow and
+  scrollback. URI length is capped at 2048 bytes and `id` at 256 bytes.
+  `Screen::dump` reports linked cells for fixtures (`osc8-hyperlink.vtt`).
+- OSC 52 is decoded in `au-core` (own base64 decoder, 256 KiB decoded / ~341
+  KiB base64 cap, at most 64 pending requests, `c`/`p`/`s` target parsed) into
+  `ClipboardRequest::{Set, Query}`. `au-app` drains requests each output frame
+  and applies `Options::allow_osc52` (default **deny**; `--allow-osc52`
+  enables; M5 config will add allow/deny/ask). Query replies are encoded back
+  through `Terminal::clipboard_response` as `OSC 52 ; c ; base64 ST`. All
+  targets currently map to the system clipboard; X11 primary/select is M6.
+- `au-app` wraps `arboard` lazily (text only; `default-features = false` drops
+  image support) and treats clipboard errors as empty/logged, never fatal.
+  Shortcuts are recognized before `au-input`: `Ctrl+Shift+C` / `Cmd+C` /
+  `Ctrl+Insert` copy the selection; `Ctrl+Shift+V` / `Cmd+V` / `Shift+Insert`
+  paste through `au_input::encode_paste` so mode 2004 is respected.
+- Hyperlinks: hovering changes the cursor to a pointer when the cell under the
+  pointer has a link; `Ctrl`/`Cmd`+click launches `http`, `https` and `mailto`
+  URIs only. Launching is isolated in `au-app/src/open.rs`: `rundll32
+  url.dll,FileProtocolHandler` on Windows (no `cmd.exe` shell parsing), `open`
+  on macOS, `xdg-open` elsewhere; the launcher is spawned and reaped on a
+  helper thread so the UI loop never blocks and Unix gets no zombies. URI
+  validation rejects control/whitespace/quote characters. There is no
+  confirmation prompt yet.
+
+**Why:** Clipboard and process launching are IO and stay at the app edge,
+while OSC parsing/decoding/link attachment remain pure and headlessly
+testable. Default-deny OSC 52 is the safe default for terminal output.
+
+**Alternatives:** calling `arboard` from `au-core` (rejected: breaks the pure
+core rule); using `cmd /C start` on Windows (rejected: cmd metacharacter
+injection risk; `rundll32` invokes ShellExecute directly); adding the `base64`
+crate (rejected: a small strict decoder/encoder is enough and keeps the core
+dependency list unchanged); launching hyperlinks on plain click (rejected:
+conflicts with focus clicks and drag selection; modifier click is the common
+terminal convention).
+

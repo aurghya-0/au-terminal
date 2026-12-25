@@ -70,7 +70,7 @@ behavior; this table is the human-readable index.
 | 1000, 1002, 1003 | Mouse reporting (press, drag, motion) | supported (`au-input` + `au-app` pointer mapping; legacy X10 bytes or SGR) |
 | 1004 | Focus events | supported (`ESC[I` / `ESC[O`) |
 | 1006 | SGR mouse encoding | supported |
-| 2004 | Bracketed paste | partial (encoder ready; clipboard paste UI in M4) |
+| 2004 | Bracketed paste | supported (`au-input` paste encoding + Ctrl+Shift+V / Cmd+V / Shift+Insert) |
 
 ### SGR
 
@@ -91,8 +91,8 @@ colon form `4:2` for double underline.
 |---|---|---|
 | 0, 2 | Window title | supported (stored per terminal) |
 | 7 | Working directory | supported (stored raw as `file://…`) |
-| 8 | Hyperlinks | unsupported (consumed) |
-| 52 | Clipboard | unsupported (policy comes with M4/M5) |
+| 8 | Hyperlinks | supported (per-cell link with URI and optional `id`; hover shows pointer, Ctrl/Cmd+click opens only `http`/`https`/`mailto`) |
+| 52 | Clipboard | supported with policy: denied unless `--allow-osc52`; `c`/`p`/`s` map to the system clipboard, `?` queries answered, empty data clears; payload bounded (256 KiB decoded, 64 pending requests) |
 | 10, 11 | Foreground/background color query | unsupported |
 
 ## Printing
@@ -117,7 +117,21 @@ colon form `4:2` for double underline.
 | Alternate screen | partial (clamped/expanded; apps redraw after the resize) |
 | Wide characters across a rewrap boundary | supported (pairs never split) |
 
+## Interaction (`au-app`)
+
+| Feature | Status |
+|---|---|
+| Scrollback view | supported (wheel when mouse reporting is off; `PageUp`/`PageDown` page, `Shift`+arrows line, `Shift+Home`/`Shift+End` top/bottom; live cursor hidden while scrolled; input or new output snaps to the live bottom; alternate screen has no scrollback view) |
+| Selection | supported (drag linear; double-click whitespace-delimited word/URL; triple-click line; `Shift`+click extends; wide glyphs widen to include both halves; selected text trims trailing spaces and joins soft-wrapped rows) |
+| Copy | supported (`Ctrl+Shift+C`, `Ctrl+Insert`, `Cmd+C` on macOS; system clipboard via `arboard`) |
+| Paste | supported (`Ctrl+Shift+V`, `Shift+Insert`, `Cmd+V`; wrapped in bracketed paste markers when mode 2004 is set) |
+| Hyperlinks (OSC 8) | hover shows the pointer cursor; `Ctrl`/`Cmd`+click opens allowed URIs in the OS handler (no confirmation prompt yet) |
+| Resize/alt-screen | clears the active selection; scrollback offset is clamped/cleared |
+
+Not yet: primary selection (X11/Wayland middle-click paste), mouse-reporting override modifier for
+local selection while an app has mouse mode enabled, kitty keyboard protocol.
+
 ## Looking ahead (M2 remainder)
 
 - `DECRQSS`, DCS payloads (currently consumed and ignored).
-- Selection state (M4) and OSC 8 hyperlink storage.
+- OSC 10/11 color queries.

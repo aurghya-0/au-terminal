@@ -45,7 +45,7 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
 | M1 — PTY plumbing | Done | Own PTY layer, shell detection, bounded reader thread, process-tree cleanup |
 | M2 — Terminal core | Mostly done | Parser, grid, scrollback/reflow, SGR, alt screen, wide chars, combining marks, grapheme clustering; remaining: DECRQSS/DCS details |
 | M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction via full reset, `--trace` frame timings; offscreen partial redraws deferred (full-frame replay measured at ~59 fps full-screen scroll) |
-| M4 — Interaction | In progress | `au-input` legacy key encoding (modifiers, app cursor mode), mouse reporting (1000/1002/1003, legacy + SGR), focus and bracketed-paste encoders; selection, copy/paste and scrollback scrolling not yet |
+| M4 — Interaction | Nearly done | `au-input` legacy key encoding, mouse reporting (1000/1002/1003, legacy + SGR), focus and bracketed-paste encoding; scrollback viewport (wheel/keys), selection (drag/double/triple click), copy/paste, OSC 8 hover/Ctrl-click and OSC 52 policy; remaining: manual daily-driver pass on Linux/macOS, kitty keyboard protocol later |
 | M5 — Configuration | Not started | `au-config` and CLI flags are placeholders |
 | M6 — Platform hardening + tabs | Planned | IME, Wayland scaling, ConPTY edge cases, tabs, multiple windows |
 | M7 — Quality & distribution | Planned | `vttest`/`esctest`, fuzzing, benchmarks, release packaging |
@@ -68,12 +68,36 @@ Progress against the milestones in [plan.md](plan.md#7-milestones):
   scrollback on resize.
 - Cursor position reports and VT102 device-attribute replies are queued and
   forwarded back to the PTY.
-- OSC 0/2 window title and OSC 7 working directory are stored per terminal.
+- OSC 0/2 window title, OSC 7 working directory, OSC 8 hyperlinks stored per
+  cell (with optional `id`, surviving reflow and scrollback) and OSC 52
+  clipboard requests decoded into bounded requests for the app.
+- Scrollback viewport (history offset, live cursor hidden while scrolled) and
+  selection in history coordinates (linear, word and line; wide-glyph aware;
+  soft-wrap-aware text extraction; survives scrolling and shifts with
+  scrollback eviction).
 
 See [docs/VT-SUPPORT.md](docs/VT-SUPPORT.md) for the full sequence-by-sequence
-support matrix. Not yet implemented: mouse reporting events, bracketed paste,
-focus events, OSC 8 hyperlinks, OSC 52 clipboard, kitty keyboard protocol,
-selection and copy/paste, config/themes, tabs/splits, image protocols.
+support matrix. Not yet implemented: kitty keyboard protocol, OSC 10/11 color
+queries, config/themes, tabs/splits, image protocols.
+
+### Interaction (`au-app` + `au-input`)
+
+- Legacy key encoding with modifiers and application cursor mode (`DECCKM`),
+  mouse reporting (1000/1002/1003, legacy X10 + SGR 1006), focus events
+  (1004) and bracketed paste (2004).
+- Scrollback browsing with the wheel (when mouse reporting is off),
+  `PageUp`/`PageDown`, `Shift`+arrows and `Shift+Home`/`Shift+End`; typing,
+  pasting or new output snaps back to the live bottom. The alternate screen
+  has no scrollback view.
+- Selection: drag (linear), double-click (whitespace-delimited word/URL),
+  triple-click (line), `Shift`+click to extend; highlighted via a translucent
+  overlay. `Ctrl+Shift+C` / `Cmd+C` / `Ctrl+Insert` copies;
+  `Ctrl+Shift+V` / `Cmd+V` / `Shift+Insert` pastes through the bracketed-paste
+  encoder.
+- OSC 8 hyperlinks: hover changes the pointer; `Ctrl`/`Cmd`+click opens
+  `http`/`https`/`mailto` URIs through the OS handler (other schemes refused).
+- OSC 52 clipboard: denied by default; `--allow-osc52` permits writes and
+  queries (payload capped at 256 KiB, bounded request queue).
 
 ### Renderer and text (`au-render`, `au-text`)
 
@@ -86,7 +110,8 @@ selection and copy/paste, config/themes, tabs/splits, image protocols.
 - sRGB-to-linear conversion for sRGB swapchains; authored palette colors are
   specified in sRGB.
 - Row-level damage tracking: only rows changed since the last presented frame
-  are reshaped and re-uploaded.
+  are reshaped and re-uploaded; selection renders as a translucent background
+  overlay, and scrollback scrolling re-renders the visible history rows.
 - Full glyph cache eviction: when an atlas fills, both atlases reset and the
   frame rebuilds with fresh allocations (bounded memory, no permanent loss).
 - Scale-factor-driven font size, and a 530 ms cursor blink timer in `au-app`.
@@ -155,14 +180,14 @@ terminal semantics; memory is bounded everywhere.
 | Path | Role |
 |---|---|
 | `crates/au` | Binary entry point: CLI/bootstrap; starts `au-app` |
-| `crates/au-app` | winit event loop, window lifecycle, PTY draining, key forwarding, cursor blink, resize/scale sync |
-| `crates/au-core` | Pure terminal state: parser, screens, scrollback, cells, modes, damage tracking |
+| `crates/au-app` | winit event loop, window lifecycle, PTY draining, key/scrollback/selection/clipboard/hyperlink handling, cursor blink, resize/scale sync |
+| `crates/au-core` | Pure terminal state: parser, screens, scrollback, viewport, cells, modes, selection, OSC 8 links, OSC 52 requests, damage tracking |
 | `crates/au-pty` | PTY and child-process management: Unix and ConPTY backends, shell detection, reader threads |
-| `crates/au-render` | `wgpu` renderer: background/decoration quads, glyph atlases, cursor, damage-driven row buffers |
+| `crates/au-render` | `wgpu` renderer: background/decoration/selection quads, glyph atlases, cursor, damage-driven row buffers |
 | `crates/au-text` | System fonts, shaping, metrics, glyph cache and rasterization |
 | `crates/au-input` | Keyboard, mouse, paste and focus encoding (legacy VT now; kitty keyboard protocol later) |
 | `crates/au-config` | TOML configuration, themes, hot reload (placeholder; planned for M5) |
-| `docs/` | [VT support](docs/VT-SUPPORT.md), [platform notes](docs/PLATFORMS.md), [decision log](docs/DECISIONS.md) |
+| `docs/` | [VT support](docs/VT-SUPPORT.md), [platform notes](docs/PLATFORMS.md), [decision log](docs/DECISIONS.md), [manual checklist](docs/DAILY-DRIVER.md) |
 | `assets/` | Logo mark and wordmark: `icon.svg`, `logo-light.svg`, `logo-dark.svg`, plus PNG exports |
 | `plan.md` | Roadmap, architecture and performance targets (source of truth) |
 
@@ -191,8 +216,9 @@ cargo run -p au
 
 The binary currently opens a 960×640 window, starts the auto-detected shell
 and runs an interactive session. `cargo run -p au -- --trace` prints
-per-frame timing lines to stderr. Other CLI flags and configuration files are
-not wired up yet.
+per-frame timing lines to stderr. OSC 52 clipboard access is denied by default;
+pass `--allow-osc52` to allow applications to write to and query the clipboard.
+Other CLI flags and configuration files are not wired up yet.
 
 ## Testing
 
@@ -214,8 +240,14 @@ The terminal core is tested headlessly:
 - **Property tests:** `crates/au-core/tests/invariants.rs` feeds arbitrary
   bytes and resize sequences and checks that the terminal never panics and
   that grid invariants hold.
+- **Interaction tests:** `crates/au-core/tests/interaction.rs` covers the
+  scrollback viewport, selection/copy rules, OSC 8 links and OSC 52 requests;
+  `au-app` tests shortcut and URI-policy helpers.
 - **PTY integration tests:** `crates/au-pty/tests/shell_roundtrip.rs` spawns
   real shells, gated per platform.
+
+Manual per-OS verification before releases follows
+[docs/DAILY-DRIVER.md](docs/DAILY-DRIVER.md).
 
 Regenerate golden snapshots after an intentional VT behavior change:
 
@@ -241,13 +273,15 @@ files, hot reload, and `--config` / `--shell` / `--working-dir` / `--log-level`.
 
 Current defaults are fixed in code: 960×640 initial window, 16 logical-pixel
 base font size scaled by the window scale factor, 10,000-line scrollback cap,
-and auto-detected shell.
+OSC 52 denied unless `--allow-osc52`, 500 ms double/triple-click window,
+3 lines per wheel notch, and auto-detected shell.
 
 ## Documentation
 
 - [plan.md](plan.md) — goals, architecture, milestones and performance targets
 - [docs/VT-SUPPORT.md](docs/VT-SUPPORT.md) — supported escape sequences and printing/resize behavior
-- [docs/PLATFORMS.md](docs/PLATFORMS.md) — ConPTY, DPI, Linux/macOS quirks and test notes
+- [docs/PLATFORMS.md](docs/PLATFORMS.md) — ConPTY, DPI, clipboard/hyperlink quirks and test notes
+- [docs/DAILY-DRIVER.md](docs/DAILY-DRIVER.md) — manual daily-driver checklist per OS
 - [docs/DECISIONS.md](docs/DECISIONS.md) — implementation-level decision log
 - [agents.md](agents.md) — conventions and instructions for coding agents
 

@@ -71,6 +71,24 @@ high-level platform strategy.
   it as EOF (same as macOS does with its own error).
 - X11 vs Wayland differences (clipboard, fractional scaling) are handled at
   the `winit` level in `au-app`; test both.
+- `arboard` is built without its optional `wayland-data-control` feature and
+  `au-core` maps all OSC 52 targets to the system clipboard, so under native
+  Wayland clipboard support goes through XWayland/X11 for now and primary
+  selection is not mapped yet (M6 hardening).
+
+## Clipboard and hyperlinks (all OSes)
+
+- `arboard` opens the system clipboard lazily on first copy/paste/OSC 52
+  action. If no interactive clipboard is available (headless session, CI) the
+  failure is logged with `tracing::warn!` and the action becomes a no-op;
+  the app does not crash.
+- OSC 52 writes and queries are denied unless `--allow-osc52` is passed.
+- OSC 8 links open in the default handler only for `http`, `https` and
+  `mailto`: `rundll32 url.dll,FileProtocolHandler` on Windows, `open` on
+  macOS, `xdg-open` on Linux. Missing handlers log a warning. There is no
+  confirmation prompt yet.
+- Manual per-OS verification lives in
+  [DAILY-DRIVER.md](DAILY-DRIVER.md).
 
 ## macOS
 
