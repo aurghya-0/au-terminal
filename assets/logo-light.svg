@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 128" role="img" aria-labelledby="title desc">
+  <title id="title">au-terminal</title>
+  <desc id="desc">The au-terminal logo: a gold prompt chevron and block cursor on a dark tile, followed by the wordmark au.</desc>
+  <defs>
+    <linearGradient id="tile" x1="18" y1="8" x2="112" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#272935"/>
+      <stop offset="1" stop-color="#0F1015"/>
+    </linearGradient>
+    <linearGradient id="prompt" x1="36" y1="42" x2="64" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F9DD7E"/>
+      <stop offset="1" stop-color="#E0A73A"/>
+    </linearGradient>
+    <linearGradient id="cursor" x1="76" y1="36" x2="98" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFECA9"/>
+      <stop offset="1" stop-color="#EFBC4C"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="27" fill="url(#tile)" stroke="#3B3E4C" stroke-width="2"/>
+  <path d="M36 42 64 64 36 86" fill="none" stroke="url(#prompt)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="76" y="36" width="22" height="56" rx="5" fill="url(#cursor)"/>
+  <g fill="none" stroke="#191A1F" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="197" cy="64" r="25"/>
+    <path d="M222 39V89"/>
+    <path d="M256 39V63C256 78 266 89 282 89C298 89 308 78 308 63V39"/>
+  </g>
+</svg>

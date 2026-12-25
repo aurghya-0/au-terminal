@@ -1,0 +1,262 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="au-terminal" src="assets/logo-light.svg" width="320">
+  </picture>
+</p>
+
+# au-terminal
+
+A fast, correct, cross-platform terminal emulator written in Rust.
+
+`au` targets Windows, Linux and macOS from one codebase: a pure, headless
+terminal core, GPU-accelerated rendering through `wgpu`, and our own PTY layer
+(ConPTY on Windows, `openpty`/`fork` on Unix). No Electron, no webview, no
+platform lock-in.
+
+> **Status:** early development, working toward v0.1. The terminal is usable
+> for basic interactive work today; see [Status](#status) for what is done and
+> what is still in progress.
+
+## Highlights
+
+- **Headless, pure terminal core** in `au-core`: parser, grid, scrollback,
+  reflow, modes and damage tracking with no IO, threads or platform code.
+- **Own PTY implementation** in `au-pty`: ConPTY with job objects on Windows,
+  `openpty`/`fork`/`exec` with a session leader on Unix. Process trees are
+  killed as a unit when a session is dropped.
+- **GPU rendering** in `au-render`: `wgpu` (DX12 / Vulkan / Metal), instanced
+  quads for backgrounds and decorations, an 8-bit mask glyph atlas plus a
+  separate RGBA atlas for color emoji, and row-level damage tracking.
+- **Correct text** through `au-text`: system font discovery and shaping via
+  `cosmic-text`, measured baselines, per-cluster glyph caching, sRGB-correct
+  colors and DPI-driven font sizing.
+- **Bounded memory**: bounded PTY channel, fixed scrollback cap (10,000 lines
+  by default), fixed-size atlases, no unbounded queues in the UI path.
+
+## Status
+
+Progress against the milestones in [plan.md](plan.md#7-milestones):
+
+| Milestone | Status | Notes |
+|---|---|---|
+| M0 — Scaffolding | Done | Workspace layout, pinned toolchain, lints, three-OS CI, window opens |
+| M1 — PTY plumbing | Done | Own PTY layer, shell detection, bounded reader thread, process-tree cleanup |
+| M2 — Terminal core | Mostly done | Parser, grid, scrollback/reflow, SGR, alt screen, wide chars, combining marks; remaining: full grapheme clustering, DECRQSS/DCS details |
+| M3 — Renderer | In progress | wgpu pipelines, mask/color glyph atlases, damage tracking, DPI scaling, cursor blink, underline styles; atlas eviction and offscreen partial redraws deferred |
+| M4 — Interaction | Started | Basic key forwarding works; full input encoding, mouse reporting, selection, copy/paste and scrolling not yet |
+| M5 — Configuration | Not started | `au-config` and CLI flags are placeholders |
+| M6 — Platform hardening + tabs | Planned | IME, Wayland scaling, ConPTY edge cases, tabs, multiple windows |
+| M7 — Quality & distribution | Planned | `vttest`/`esctest`, fuzzing, benchmarks, release packaging |
+
+## Features
+
+### Terminal core (`au-core`)
+
+- VT parsing on top of `vte`; cursor movement, erase, insert/delete, scroll
+  regions, tabs, DEC Special Graphics and background color erase (BCE).
+- SGR: 16 colors, 256-color and truecolor (`38;5;n`, `38;2;r;g;b` and colon
+  forms), bold, dim, italic, reverse, strikethrough and underline styles
+  (single, double, curly, dotted, dashed).
+- Alternate screen (mode 47/1047/1049), cursor save/restore, autowrap, origin
+  mode, cursor visibility and blink mode.
+- Wide (CJK) characters stored as intact pairs, combining marks, and reflow of
+  both the primary screen and scrollback on resize.
+- Cursor position reports and VT102 device-attribute replies are queued and
+  forwarded back to the PTY.
+- OSC 0/2 window title and OSC 7 working directory are stored per terminal.
+
+See [docs/VT-SUPPORT.md](docs/VT-SUPPORT.md) for the full sequence-by-sequence
+support matrix. Not yet implemented: mouse reporting events, bracketed paste,
+focus events, OSC 8 hyperlinks, OSC 52 clipboard, kitty keyboard protocol,
+selection and copy/paste, config/themes, tabs/splits, image protocols.
+
+### Renderer and text (`au-render`, `au-text`)
+
+- `wgpu` renderer with instanced background/decoration quads, per-row instance
+  buffers and two glyph pipelines (alpha-mask and color).
+- System font discovery and shaping via `cosmic-text`, with fallback for
+  missing glyphs and a per-cluster glyph cache rasterized through `swash`.
+- Measured baselines and cell metrics, correct alignment for descenders,
+  decorations and wide-character tail cells.
+- sRGB-to-linear conversion for sRGB swapchains; authored palette colors are
+  specified in sRGB.
+- Row-level damage tracking: only rows changed since the last presented frame
+  are reshaped and re-uploaded.
+- Scale-factor-driven font size, and a 530 ms cursor blink timer in `au-app`.
+
+### PTY and process management (`au-pty`)
+
+- `Session::spawn` starts a shell (or any command) attached to a PTY; the
+  output reader is moved out with `take_reader()` and drained on a dedicated
+  thread into a bounded `crossbeam-channel`.
+- Shell detection: on Windows `pwsh.exe` → `powershell.exe` → `cmd.exe`
+  (`%ComSpec%`); on Unix `$SHELL` → `/bin/sh`.
+- Resize is propagated with `TIOCSWINSZ` on Unix and `ResizePseudoConsole` on
+  Windows; dropping the session kills the whole process tree.
+
+## Architecture
+
+```
+          +--------------------------------------------------------+
+          |                      au (binary)                       |
+          +---------------------------+----------------------------+
+                                      |
+          +---------------------------v----------------------------+
+          |                        au-app                          |
+          |   winit event loop, window, input, PTY channel drain   |
+          |                                                        |
+          |  keyboard -> encode -> Session::write_all -> PTY       |
+          |                                                        |
+          |  PTY -> bounded channel -> au-core::Terminal           |
+          +-------------------+--------------------+---------------+
+                              | read-only Screen   |
+                              v                    v
+          +----------------------+        +---------------------+
+          |      au-render       | <----> |      au-text        |
+          | wgpu quads, atlases  |        | fonts, shaping      |
+          +----------------------+        +---------------------+
+```
+
+Data flow:
+
+1. A PTY reader thread drains shell output into a bounded channel and wakes the
+   event loop.
+2. The UI thread drains the channel into `au-core::Terminal`, which parses VT
+   sequences and updates the grid.
+3. `au-render` reads a read-only `Screen` snapshot; only damaged rows are
+   reshaped by `au-text` and re-uploaded to the GPU.
+4. Keyboard input is encoded and written back to the PTY.
+
+Dependency direction is one-way:
+
+```
+au → au-app → {au-core, au-render, au-input, au-config, au-pty}
+au-render → {au-core, au-text}
+au-input  → au-core
+au-pty    → platform crates only
+au-core   → nothing platform-specific
+```
+
+Architecture rules (see [agents.md](agents.md) for the full list): `au-core`
+stays pure and headlessly testable; platform code lives only in `au-pty` (plus
+small marked spots in `au-app`); the UI thread never blocks; renderers own no
+terminal semantics; memory is bounded everywhere.
+
+## Workspace layout
+
+| Path | Role |
+|---|---|
+| `crates/au` | Binary entry point: CLI/bootstrap; starts `au-app` |
+| `crates/au-app` | winit event loop, window lifecycle, PTY draining, key forwarding, cursor blink, resize/scale sync |
+| `crates/au-core` | Pure terminal state: parser, screens, scrollback, cells, modes, damage tracking |
+| `crates/au-pty` | PTY and child-process management: Unix and ConPTY backends, shell detection, reader threads |
+| `crates/au-render` | `wgpu` renderer: background/decoration quads, glyph atlases, cursor, damage-driven row buffers |
+| `crates/au-text` | System fonts, shaping, metrics, glyph cache and rasterization |
+| `crates/au-input` | Keyboard/mouse encoding for legacy and kitty protocols (placeholder; planned for M4) |
+| `crates/au-config` | TOML configuration, themes, hot reload (placeholder; planned for M5) |
+| `docs/` | [VT support](docs/VT-SUPPORT.md), [platform notes](docs/PLATFORMS.md), [decision log](docs/DECISIONS.md) |
+| `assets/` | Logo mark and wordmark: `icon.svg`, `logo-light.svg`, `logo-dark.svg`, plus PNG exports |
+| `plan.md` | Roadmap, architecture and performance targets (source of truth) |
+
+## Getting started
+
+### Prerequisites
+
+- **Rust stable 1.100.1**, pinned in `rust-toolchain.toml` (`rustup` installs
+  it automatically).
+- **Windows:** MSVC build tools; Windows 10 1809 or newer for ConPTY. Windows
+  ARM64 is a first-class target.
+- **Linux:** a Vulkan driver and X11/Wayland development headers. CI installs
+  `libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcursor-dev
+  libxrandr-dev libxi-dev`.
+- **macOS:** Xcode command line tools.
+
+Cross-compiling to other operating systems also needs a matching linker and
+SDK; CI is the authority for Linux and macOS coverage.
+
+### Build and run
+
+```sh
+cargo build --workspace
+cargo run -p au
+```
+
+The binary currently opens a 960×640 window, starts the auto-detected shell
+and runs an interactive session. CLI flags and configuration files are not
+wired up yet.
+
+## Testing
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p au-core
+```
+
+The terminal core is tested headlessly:
+
+- **Golden fixtures:** every `.vtt` file in `crates/au-core/tests/fixtures/` is
+  fed to a fresh `Terminal` and the resulting screen is compared against an
+  `insta` snapshot. Fixture files may start with a directive such as
+  `#! size=80x24 scrollback=1000`, support `\xNN`, `\e`, `\r`, `\n`, `\t`,
+  `\\` escapes and `\R{cols}x{rows}` resizes, and are documented in
+  `crates/au-core/tests/fixtures.rs`.
+- **Property tests:** `crates/au-core/tests/invariants.rs` feeds arbitrary
+  bytes and resize sequences and checks that the terminal never panics and
+  that grid invariants hold.
+- **PTY integration tests:** `crates/au-pty/tests/shell_roundtrip.rs` spawns
+  real shells, gated per platform.
+
+Regenerate golden snapshots after an intentional VT behavior change:
+
+```sh
+INSTA_UPDATE=always cargo test -p au-core
+```
+
+PowerShell:
+
+```powershell
+$env:INSTA_UPDATE = "always"; cargo test -p au-core
+```
+
+CI in [.github/workflows/ci.yml](.github/workflows/ci.yml) runs formatting (on
+Linux), clippy with `-D warnings`, tests and a workspace build on
+`windows-latest`, `ubuntu-latest` and `macos-latest`.
+
+## Configuration
+
+Not implemented yet. `au-config` is currently a placeholder and `au` takes no
+CLI flags. The M5 plan covers a TOML schema, per-platform config paths, theme
+files, hot reload, and `--config` / `--shell` / `--working-dir` / `--log-level`.
+
+Current defaults are fixed in code: 960×640 initial window, 16 logical-pixel
+base font size scaled by the window scale factor, 10,000-line scrollback cap,
+and auto-detected shell.
+
+## Documentation
+
+- [plan.md](plan.md) — goals, architecture, milestones and performance targets
+- [docs/VT-SUPPORT.md](docs/VT-SUPPORT.md) — supported escape sequences and printing/resize behavior
+- [docs/PLATFORMS.md](docs/PLATFORMS.md) — ConPTY, DPI, Linux/macOS quirks and test notes
+- [docs/DECISIONS.md](docs/DECISIONS.md) — implementation-level decision log
+- [agents.md](agents.md) — conventions and instructions for coding agents
+
+## Contributing
+
+- Keep changes small and focused; run `cargo fmt`, clippy with `-D warnings`
+  and the test suite before submitting.
+- Terminal behavior changes need a `.vtt` fixture with a checked-in snapshot.
+  New escape sequences or status changes must update
+  [docs/VT-SUPPORT.md](docs/VT-SUPPORT.md).
+- Record implementation decisions in [docs/DECISIONS.md](docs/DECISIONS.md);
+  keep scope and milestones current in [plan.md](plan.md).
+- Do not remove platform-specific tests to make another platform green.
+- New dependencies must be MIT, Apache-2.0, BSD or ISC licensed; no GPL/AGPL.
+
+## License
+
+Dual-licensed under **MIT OR Apache-2.0**, as declared in the workspace
+manifest (`Cargo.toml`).
