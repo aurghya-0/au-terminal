@@ -264,6 +264,19 @@ fn resize_clears_selection_and_clamps_scroll() {
 }
 
 #[test]
+fn ed3_clears_selection_and_marks_screen_damaged() {
+    let mut terminal = Terminal::new(10, 2, 10);
+    terminal.advance(b"hello\r\nworld");
+    terminal.selection_start(0, 0);
+    terminal.selection_extend(1, 2);
+    terminal.clear_damage();
+    terminal.advance(b"\x1b[3J");
+    assert_eq!(terminal.selection(), None);
+    assert_eq!(terminal.scrollback().len(), 0);
+    assert!(terminal.screen().damage().is_full());
+}
+
+#[test]
 fn osc8_links_attach_to_cells_and_ignore_sgr_reset() {
     let mut terminal = Terminal::new(20, 2, 0);
     terminal.advance(b"\x1b]8;id=doc;https://example.com/doc\x1b\\do");

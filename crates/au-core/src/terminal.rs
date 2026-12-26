@@ -1056,7 +1056,7 @@ impl Perform for Terminal {
             'J' => {
                 if self.active_mut().erase_display(raw(0)) {
                     self.scrollback.clear();
-                    self.selection = None;
+                    self.set_selection(None);
                     self.scroll_offset = 0;
                 }
             }

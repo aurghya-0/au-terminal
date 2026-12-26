@@ -320,6 +320,9 @@ Three phases:
   private marker; `? h/l/c`, `! p` and `* y` remain explicitly handled, so
   xterm private probes no longer alter pen or screen state. Added
   `private-csi-ignored.vtt` fixture/snapshot.
+- ✅ Audit fix #10 (2026-12-26): `ED 3` clears the selection through
+  `set_selection`, marking the screen damaged so stale selection highlights
+  are repainted. Added an interaction test.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and
