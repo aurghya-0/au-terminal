@@ -32,6 +32,11 @@ const MAX_HYPERLINK_ID: usize = 256;
 /// Pending OSC 52 requests kept between frames; excess requests are dropped.
 const MAX_PENDING_CLIPBOARD_REQUESTS: usize = 64;
 
+/// Bound on buffered OSC bytes: enough for the largest accepted OSC 52.
+const OSC_BUFFER_BYTES: usize = MAX_CLIPBOARD_BASE64 + 16;
+
+type VtParser = vte::Parser<OSC_BUFFER_BYTES>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhichScreen {
     Primary,
@@ -41,7 +46,7 @@ enum WhichScreen {
 /// A complete terminal: feeds bytes in, tracks screen state, and queues
 /// responses (cursor position reports, device attributes) for the pty.
 pub struct Terminal {
-    parser: vte::Parser,
+    parser: Option<Box<VtParser>>,
     primary: Screen,
     alternate: Screen,
     active: WhichScreen,
@@ -70,7 +75,7 @@ impl Terminal {
     /// Creates a terminal of `cols`x`rows` with a bounded scrollback.
     pub fn new(cols: u16, rows: u16, scrollback_limit: usize) -> Self {
         Self {
-            parser: vte::Parser::new(),
+            parser: Some(Box::new(VtParser::new_with_size())),
             primary: Screen::new(cols, rows),
             alternate: Screen::new(cols, rows),
             active: WhichScreen::Primary,
@@ -95,9 +100,9 @@ impl Terminal {
     /// `self`: take it out, drive it with `&mut self`, put it back.
     /// New output snaps the scrollback view to the live bottom.
     pub fn advance(&mut self, bytes: &[u8]) {
-        let mut parser = std::mem::replace(&mut self.parser, vte::Parser::new());
+        let mut parser = self.parser.take().expect("vt parser present");
         parser.advance(self, bytes);
-        self.parser = parser;
+        self.parser = Some(parser);
         // Show trailing printable text immediately; clusters split across
         // reads are rejoined by the screen's continuation handling.
         self.flush_pending();
@@ -1212,7 +1217,7 @@ fn component(value: u16) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::Terminal;
+    use super::{OSC_BUFFER_BYTES, Terminal};
     use crate::Cell;
 
     fn run(input: &str, cols: u16, rows: u16) -> String {
@@ -1278,6 +1283,21 @@ mod tests {
         assert_eq!(terminal.title(), "my title");
         assert_eq!(terminal.icon_title(), "my title");
         assert_eq!(terminal.cwd(), Some("file://host/tmp"));
+    }
+
+    #[test]
+    fn unterminated_oversized_osc_is_bounded() {
+        let mut terminal = Terminal::new(10, 2, 0);
+        terminal.advance(b"\x1b]0;");
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..32 {
+            terminal.advance(&chunk);
+        }
+        assert_eq!(terminal.title(), "");
+        terminal.advance(b"\x07");
+        assert_ne!(terminal.title(), "");
+        assert!(terminal.title().len() <= OSC_BUFFER_BYTES);
+        assert!(terminal.title().bytes().all(|byte| byte == b'x'));
     }
 
     #[test]

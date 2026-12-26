@@ -105,6 +105,9 @@ colon form `4:2` for double underline.
 | 52 | Clipboard | supported with policy (`clipboard.osc52 = deny|allow|ask`, default deny; `--allow-osc52` forces allow); `ask` prompts via the window title (`y`/`Enter` allow, `n`/`Escape` deny); `c` maps to `CLIPBOARD`, `p`/`s` map to X11 `PRIMARY` (system clipboard fallback on other hosts), `q` unsupported; `?` queries answered, empty data clears; payload bounded (256 KiB decoded, 64 pending requests) |
 | 4, 5, 10, 11, 12 | Color set/query | unsupported |
 
+OSC input is buffered up to the largest accepted OSC 52 payload plus framing
+(349,544 bytes); bytes beyond that are discarded until the terminator.
+
 ## Printing
 
 | Feature | Status |

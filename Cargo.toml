@@ -44,7 +44,7 @@ toml = "0.8"
 tracing = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
-vte = "0.15"
+vte = { version = "0.15", default-features = false }
 wgpu = "31"
 windows = { version = "0.101", features = [
     "Win32_Foundation",

@@ -304,6 +304,10 @@ Three phases:
 - ✅ Audit fix #5 (2026-12-26): cell grapheme clusters cap stored extra bytes
   at 64, dropping further marks before they can grow memory or joined strings
   without bound. Added `combining-cap.vtt` fixture/snapshot and unit test.
+- ✅ Audit fix #6 (2026-12-26): the `vte` parser now runs without `std` on a
+  boxed fixed-size OSC buffer sized for the maximum OSC 52 payload, so
+  oversized or unterminated OSC strings cannot grow memory. Added a 2 MB
+  unterminated-OSC unit test.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and
