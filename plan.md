@@ -344,6 +344,11 @@ Three phases:
 - ✅ Audit fix #15 (2026-12-26): Unix spawn resolves `PATH` in the parent and
   passes a prebuilt argv array to `execv`, so no `execvp` allocation or lock
   runs after `forkpty`. Added a Unix bare-command test.
+- ✅ Audit fix #16 (2026-12-26): added fixtures and tests for every earlier
+  audit bug (reflow history, pending wrap, trailing SGR, multi-line scroll-up,
+  combining cap, bounded OSC, private CSI, ED 3 damage), exported parser cell
+  and OSC bounds, assert them in property tests, and make the fuzz target seed
+  long unterminated OSC and combining-mark runs.
 - ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
   reporting is off, wheel events on the alternate screen send Up/Down cursor
   keys (respecting application cursor mode) instead of being dropped; the

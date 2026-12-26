@@ -46,7 +46,7 @@ pub(crate) fn cluster_width(text: &str) -> u8 {
 
 /// Maximum bytes kept after a cell's leading character (combining marks,
 /// joiners, variation selectors and trailing emoji components).
-pub(crate) const MAX_EXTRA_BYTES: usize = 64;
+pub const MAX_EXTRA_BYTES: usize = 64;
 
 /// Longest prefix of `text` within `budget` bytes, never splitting a char.
 pub(crate) fn extra_prefix(text: &str, budget: usize) -> &str {

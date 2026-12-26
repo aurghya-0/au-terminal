@@ -15,11 +15,11 @@ mod selection;
 mod terminal;
 mod view;
 
-pub use cell::{Attrs, Cell, Color, Hyperlink, Link, Pen, Underline};
+pub use cell::{Attrs, Cell, Color, Hyperlink, Link, MAX_EXTRA_BYTES, Pen, Underline};
 pub use clipboard::{ClipboardRequest, ClipboardTarget, MAX_CLIPBOARD_BYTES};
 pub use row::Row;
 pub use screen::{Cursor, Damage, Modes, MouseMode, Screen};
 pub use scrollback::Scrollback;
 pub use selection::{Position, Selection, SelectionKind};
-pub use terminal::{DEFAULT_SCROLLBACK, Terminal};
+pub use terminal::{DEFAULT_SCROLLBACK, MAX_OSC_BYTES, Terminal};
 pub use view::Viewport;

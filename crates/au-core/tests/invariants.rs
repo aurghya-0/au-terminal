@@ -1,11 +1,26 @@
 //! Property tests: arbitrary input must never panic and must leave the
 //! screen in a consistent state.
 
-use au_core::Terminal;
+use au_core::{MAX_EXTRA_BYTES, MAX_OSC_BYTES, Terminal};
 use proptest::prelude::*;
 
 fn arbitrary_input() -> impl Strategy<Value = Vec<u8>> {
-    proptest::collection::vec(any::<u8>(), 0..4096)
+    proptest::collection::vec(any::<u8>(), 0..16_384)
+}
+
+fn assert_bounded(terminal: &Terminal) {
+    assert!(terminal.title().len() <= MAX_OSC_BYTES);
+    assert!(terminal.icon_title().len() <= MAX_OSC_BYTES);
+    assert!(terminal.cwd().is_none_or(|cwd| cwd.len() <= MAX_OSC_BYTES));
+    assert!(terminal.scrollback().len() <= terminal.scrollback().limit());
+    let screen = terminal.screen();
+    for row in 0..screen.rows() {
+        for col in 0..screen.cols() {
+            if let Some(extra) = &screen.cell(row, col).extra {
+                assert!(extra.len() <= MAX_EXTRA_BYTES);
+            }
+        }
+    }
 }
 
 proptest! {
@@ -13,6 +28,7 @@ proptest! {
     fn arbitrary_bytes_never_panic(data in arbitrary_input()) {
         let mut terminal = Terminal::new(20, 6, 100);
         terminal.advance(&data);
+        assert_bounded(&terminal);
         let _ = terminal.screen().dump();
     }
 
@@ -45,6 +61,7 @@ proptest! {
         }
 
         prop_assert!(terminal.scrollback().len() <= terminal.scrollback().limit());
+        assert_bounded(&terminal);
     }
 
     #[test]
@@ -72,4 +89,29 @@ proptest! {
         terminal.clear_selection();
         let _ = terminal.selection_text();
     }
+}
+
+#[test]
+fn oversized_osc_and_combining_runs_stay_bounded() {
+    let mut terminal = Terminal::new(8, 3, 10);
+    let mut osc = b"\x1b]0;".to_vec();
+    osc.resize(MAX_OSC_BYTES + 4096, b'x');
+    terminal.advance(&osc);
+    terminal.advance(b"\x07");
+    let mut marks = String::from("e");
+    for _ in 0..10_000 {
+        marks.push('\u{301}');
+    }
+    terminal.advance(marks.as_bytes());
+    assert_bounded(&terminal);
+    assert!(terminal.title().is_empty(), "oversized OSC must be dropped");
+    assert_eq!(
+        terminal
+            .screen()
+            .cell(0, 0)
+            .extra
+            .as_ref()
+            .map(|extra| extra.len()),
+        Some(MAX_EXTRA_BYTES)
+    );
 }

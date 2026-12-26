@@ -33,10 +33,10 @@ const MAX_HYPERLINK_ID: usize = 256;
 const MAX_PENDING_CLIPBOARD_REQUESTS: usize = 64;
 
 /// Bound on buffered OSC bytes: enough for the largest accepted OSC 52.
-const OSC_BUFFER_BYTES: usize = MAX_CLIPBOARD_BASE64 + 16;
+pub const MAX_OSC_BYTES: usize = MAX_CLIPBOARD_BASE64 + 16;
 
 /// Byte-level tracking of OSC strings so the vte parser's internal buffer
-/// never receives more than [`OSC_BUFFER_BYTES`] content bytes.
+/// never receives more than [`MAX_OSC_BYTES`] content bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum OscScan {
     #[default]
@@ -45,7 +45,7 @@ enum OscScan {
     Escape,
     /// Inside an OSC string; payload bytes buffered so far.
     OscString(usize),
-    /// OSC payload exceeded [`OSC_BUFFER_BYTES`]; drop bytes until its end.
+    /// OSC payload exceeded [`MAX_OSC_BYTES`]; drop bytes until its end.
     Discarding,
 }
 
@@ -134,7 +134,7 @@ impl Terminal {
     }
 
     /// Feeds parser input in bounded pieces, dropping OSC payload beyond
-    /// [`OSC_BUFFER_BYTES`] until its terminator so vte's buffer stays bounded.
+    /// [`MAX_OSC_BYTES`] until its terminator so vte's buffer stays bounded.
     fn feed_parser(&mut self, parser: &mut vte::Parser, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             match self.osc_scan {
@@ -172,7 +172,7 @@ impl Terminal {
                         .iter()
                         .position(|&byte| is_osc_terminator(byte))
                         .unwrap_or(bytes.len());
-                    let room = OSC_BUFFER_BYTES.saturating_sub(len);
+                    let room = MAX_OSC_BYTES.saturating_sub(len);
                     let take = terminator.min(room);
                     if take > 0 {
                         parser.advance(self, &bytes[..take]);
