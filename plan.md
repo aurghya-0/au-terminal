@@ -293,8 +293,10 @@ Three phases:
   re-pushing rewrapped overflow, so resizing no longer duplicates history.
   Added `reflow-scrollback.vtt` fixture/snapshot.
 - ✅ Audit fix #2 (2026-12-26): resize reflow preserves pending wrap at the
-  right margin, so the next printable character wraps instead of overwriting
-  the last cell. Added `reflow-pending-wrap.vtt` fixture/snapshot.
+  right margin (including a trailing space that filled the margin), so the
+  next printable character wraps instead of overwriting the last cell. Added
+  `reflow-pending-wrap.vtt` and `reflow-pending-wrap-space.vtt`
+  fixtures/snapshots.
 - ✅ Audit fix #3 (2026-12-26): semicolon truecolor SGR consumes at most its
   own four parameters, so trailing attributes no longer corrupt the color.
   Added `sgr-colors-trailing.vtt` fixture/snapshot.

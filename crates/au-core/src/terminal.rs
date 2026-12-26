@@ -515,8 +515,14 @@ impl Terminal {
                 })
                 .map(|offset| offset.min(line.len()));
 
-            // Trailing blanks are padding, not content.
-            while line.last().is_some_and(Cell::is_blank) {
+            // Trailing blanks are padding, not content, but cells up to a
+            // pending-wrap cursor keep the space it just filled.
+            let keep = if cursor_pending {
+                cursor_offset.unwrap_or(0)
+            } else {
+                0
+            };
+            while line.len() > keep && line.last().is_some_and(Cell::is_blank) {
                 line.pop();
             }
 
