@@ -1,0 +1,10 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+RU
+
+cursor: 0;2
+0,0: fg=#ff0000 bg=default bold
+0,1: fg=default bg=#010203 underline
+scrollback: 0

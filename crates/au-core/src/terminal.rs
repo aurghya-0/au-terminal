@@ -728,9 +728,11 @@ impl Terminal {
                         // Colon form: parameters live in subparams.
                         apply_extended_color(&group[1..], target);
                     } else {
-                        // Semicolon form: parameters are separate groups.
+                        // Semicolon form: parameters are separate groups, and
+                        // at most `5;n` or `2;r;g;b` belong to this color.
                         let rest: Vec<u16> = groups[index + 1..]
                             .iter()
+                            .take(4)
                             .filter_map(|group| group.first().copied())
                             .collect();
                         index += apply_extended_color(&rest, target);

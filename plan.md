@@ -295,6 +295,9 @@ Three phases:
 - ✅ Audit fix #2 (2026-12-26): resize reflow preserves pending wrap at the
   right margin, so the next printable character wraps instead of overwriting
   the last cell. Added `reflow-pending-wrap.vtt` fixture/snapshot.
+- ✅ Audit fix #3 (2026-12-26): semicolon truecolor SGR consumes at most its
+  own four parameters, so trailing attributes no longer corrupt the color.
+  Added `sgr-colors-trailing.vtt` fixture/snapshot.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and
