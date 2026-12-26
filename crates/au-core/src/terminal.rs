@@ -829,6 +829,18 @@ impl Terminal {
             modes.mouse = MouseMode::Off;
         }
     }
+
+    /// Handles private CSI sequences with explicit meaning here.
+    fn csi_private(&mut self, private: u8, action: char, values: &[&[u16]]) {
+        match (private, action) {
+            (b'?', 'h') => self.set_modes(values, true, Some(b'?')),
+            (b'?', 'l') => self.set_modes(values, false, Some(b'?')),
+            (b'?', 'c') => self.responses.extend_from_slice(b"\x1b[?6c"),
+            (b'!', 'p') => self.soft_reset(),
+            (b'*', 'y') => self.report_checksum(values),
+            _ => {}
+        }
+    }
 }
 
 /// Resets SGR attributes, colors and underline style while keeping the
@@ -997,6 +1009,10 @@ impl Perform for Terminal {
         // Xterm treats a missing or zero count as 1 for movement commands.
         let count = |index: usize| -> u16 { nth(index, 1).max(1) };
 
+        if let Some(private) = private {
+            self.csi_private(private, action, &values);
+            return;
+        }
         match action {
             'A' => self.active_mut().move_up(count(0)),
             'B' | 'e' => self.active_mut().move_down(count(0)),
@@ -1065,8 +1081,8 @@ impl Perform for Terminal {
                 self.active_mut().set_scroll_region(top, bottom);
             }
             'm' => self.sgr(params),
-            'h' => self.set_modes(&values, true, private),
-            'l' => self.set_modes(&values, false, private),
+            'h' => self.set_modes(&values, true, None),
+            'l' => self.set_modes(&values, false, None),
             's' => self.active_mut().save_cursor(),
             'u' => self.active_mut().restore_cursor(),
             'g' => match raw(0) {
@@ -1074,12 +1090,8 @@ impl Perform for Terminal {
                 _ => self.active_mut().clear_tab_stop(),
             },
             'n' => self.device_status(raw(0)),
-            'p' if private == Some(b'!') => self.soft_reset(),
-            'y' if private == Some(b'*') => self.report_checksum(&values),
-            'c' if private.is_none() || private == Some(b'?') => {
-                self.responses.extend_from_slice(b"\x1b[?6c");
-            }
-            't' if private.is_none() => self.window_op(&values),
+            'c' => self.responses.extend_from_slice(b"\x1b[?6c"),
+            't' => self.window_op(&values),
             _ => {}
         }
     }

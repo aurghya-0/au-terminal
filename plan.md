@@ -316,6 +316,10 @@ Three phases:
   and per-tab writer thread; the UI only enqueues. A cloned input handle
   leaves session resize and child polling unchanged. Added cloned-input
   roundtrip coverage and an input-queue unit test.
+- ✅ Audit fix #9 (2026-12-26): standard CSI actions run only without a
+  private marker; `? h/l/c`, `! p` and `* y` remain explicitly handled, so
+  xterm private probes no longer alter pen or screen state. Added
+  `private-csi-ignored.vtt` fixture/snapshot.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and
