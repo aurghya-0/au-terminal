@@ -89,6 +89,16 @@ impl Session {
         self.writer.write_all(data)
     }
 
+    /// Clones the input pipe for a dedicated background writer thread.
+    ///
+    /// # Errors
+    /// Returns an error if the pty input handle cannot be duplicated.
+    pub fn clone_input(&self) -> io::Result<PtyInput> {
+        Ok(PtyInput {
+            inner: self.writer.inner.clone_input()?,
+        })
+    }
+
     /// Informs the terminal and the child of a new window size.
     ///
     /// # Errors
@@ -135,6 +145,21 @@ impl PtyWriter {
 }
 
 impl Write for PtyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A cloned input pipe that can be owned by a background writer thread.
+pub struct PtyInput {
+    inner: crate::platform::PipeWriter,
+}
+
+impl Write for PtyInput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.inner.write(buf)
     }

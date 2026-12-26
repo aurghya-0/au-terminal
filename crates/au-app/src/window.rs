@@ -3,18 +3,20 @@
 //!
 //! All methods here are platform-neutral but use winit types for window and
 //! input events; the event loop in `lib.rs` routes events by window id. A
-//! tab's output receiver is declared before its session so dropping the tab
-//! unblocks the reader thread before the pseudoconsole closes.
+//! tab's input queue and output receiver are declared before its session so
+//! dropping the tab stops the writer and unblocks the reader before the
+//! pseudoconsole closes.
 
 use std::cmp::Ordering;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use au_core::{ClipboardRequest, MouseMode, Terminal};
 use au_input::{KeyModes, MouseAction, MouseButton, MouseEvent};
-use au_pty::{ExitStatus, PtySize, Session};
+use au_pty::{ExitStatus, PtyInput, PtySize, Session};
 use au_render::{Preedit, Renderer};
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta};
 use winit::keyboard::ModifiersState;
@@ -31,6 +33,43 @@ const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Maximum queued pty chunks fed into a terminal per UI event batch.
 const MAX_DRAIN_CHUNKS: usize = 16;
+
+/// Bounded queue of input chunks waiting for the background pty writer.
+const INPUT_QUEUE_CAPACITY: usize = 64;
+
+/// Starts a background writer thread owning `input`; the UI only enqueues.
+pub(crate) fn spawn_input_writer(mut input: PtyInput) -> std::io::Result<Sender<Vec<u8>>> {
+    let (tx, rx) = bounded::<Vec<u8>>(INPUT_QUEUE_CAPACITY);
+    std::thread::Builder::new()
+        .name("au-pty-writer".into())
+        .spawn(move || {
+            while let Ok(chunk) = rx.recv() {
+                if let Err(err) = input.write_all(&chunk) {
+                    tracing::debug!(%err, "pty write failed");
+                    break;
+                }
+            }
+        })?;
+    Ok(tx)
+}
+
+fn enqueue_input(input: &Sender<Vec<u8>>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    match input.try_send(bytes.to_vec()) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            tracing::debug!(len = bytes.len(), "pty input queue full; dropping input");
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            tracing::debug!(
+                len = bytes.len(),
+                "pty input writer stopped; dropping input"
+            );
+        }
+    }
+}
 
 /// Window title shown while the `ask` clipboard policy waits for an answer.
 pub(crate) const CLIPBOARD_PROMPT_TITLE: &str =
@@ -53,6 +92,8 @@ struct ClickState {
 pub(crate) struct Tab {
     /// Session identifier used to route pty output events.
     pub(crate) id: SessionId,
+    /// Bounded queue feeding the background pty writer.
+    pub(crate) input: Option<Sender<Vec<u8>>>,
     /// Shell output channel. Declared before `session` so it drops first
     /// when the tab closes, unblocking a reader parked on a full channel.
     pub(crate) output: Option<Receiver<Vec<u8>>>,
@@ -72,10 +113,12 @@ impl Tab {
         id: SessionId,
         terminal: Terminal,
         output: Receiver<Vec<u8>>,
+        input: Sender<Vec<u8>>,
         session: Session,
     ) -> Self {
         Self {
             id,
+            input: Some(input),
             output: Some(output),
             session: Some(session),
             pending_exit: None,
@@ -85,14 +128,15 @@ impl Tab {
         }
     }
 
-    /// Writes bytes to the shell, returning whether a session was present.
+    /// Enqueues bytes for the shell, returning whether a session was present.
     pub(crate) fn write(&mut self, bytes: &[u8]) -> bool {
-        if let Some(session) = &mut self.session {
-            let _ = session.write_all(bytes);
-            true
-        } else {
-            false
+        if self.session.is_none() {
+            return false;
         }
+        if let Some(input) = &self.input {
+            enqueue_input(input, bytes);
+        }
+        true
     }
 
     /// Sends queued terminal responses (cursor position, device attributes,
@@ -101,9 +145,9 @@ impl Tab {
         if self.terminal.responses().is_empty() {
             return;
         }
-        let (terminal, session) = (&mut self.terminal, &mut self.session);
-        if let Some(session) = session {
-            let _ = session.write_all(terminal.responses());
+        let (terminal, input) = (&mut self.terminal, &self.input);
+        if let Some(input) = input {
+            enqueue_input(input, terminal.responses());
         }
         terminal.clear_responses();
     }
@@ -117,7 +161,7 @@ impl Tab {
         let mut disconnected = false;
         let Self {
             output,
-            session,
+            input,
             terminal,
             ..
         } = self;
@@ -130,8 +174,8 @@ impl Tab {
                     changed = true;
                     terminal.advance(&chunk);
                     if !terminal.responses().is_empty() {
-                        if let Some(session) = session {
-                            let _ = session.write_all(terminal.responses());
+                        if let Some(input) = input.as_ref() {
+                            enqueue_input(input, terminal.responses());
                         }
                         terminal.clear_responses();
                     }
@@ -989,7 +1033,7 @@ mod tests {
 
     use super::{
         CLIPBOARD_PROMPT_TITLE, MAX_DRAIN_CHUNKS, SessionId, Tab, active_after_close,
-        cycle_tab_index,
+        cycle_tab_index, enqueue_input,
     };
 
     fn idle_tab(title: &str) -> Tab {
@@ -999,6 +1043,7 @@ mod tests {
         }
         Tab {
             id: SessionId(1),
+            input: None,
             output: None,
             session: None,
             pending_exit: None,
@@ -1047,6 +1092,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(2);
         let mut tab = Tab {
             id: SessionId(2),
+            input: None,
             output: Some(rx),
             session: None,
             pending_exit: None,
@@ -1068,6 +1114,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(MAX_DRAIN_CHUNKS + 2);
         let mut tab = Tab {
             id: SessionId(3),
+            input: None,
             output: Some(rx),
             session: None,
             pending_exit: None,
@@ -1088,5 +1135,14 @@ mod tests {
             tab.terminal.screen().cursor().col,
             u16::try_from(MAX_DRAIN_CHUNKS + 2).expect("count fits")
         );
+    }
+
+    #[test]
+    fn input_queue_drops_excess_without_blocking() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        enqueue_input(&tx, b"a");
+        enqueue_input(&tx, b"bb");
+        assert_eq!(rx.try_recv(), Ok(b"a".to_vec()));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -121,7 +121,28 @@ impl Write for Writer {
     }
 }
 
+/// Write-only duplicate of the pty input pipe for a background writer.
+pub(crate) struct PipeWriter {
+    pipe: File,
+}
+
+impl Write for PipeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pipe.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pipe.flush()
+    }
+}
+
 impl Writer {
+    pub(crate) fn clone_input(&self) -> io::Result<PipeWriter> {
+        Ok(PipeWriter {
+            pipe: self.pipe.try_clone()?,
+        })
+    }
+
     pub(crate) fn resize(&mut self, size: PtySize) -> io::Result<()> {
         // SAFETY: the pseudoconsole handle is valid for the lifetime of self.
         unsafe { ResizePseudoConsole(self.conpty.0, coord(size)) }.map_err(win_err)

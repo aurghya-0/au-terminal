@@ -312,6 +312,10 @@ Three phases:
   chunks and schedules one follow-up wake when output remains, keeping input,
   redraws and close responsive under a continuous output flood. Added a tab
   drain batch unit test.
+- ✅ Audit fix #8 (2026-12-26): PTY input writes go through a bounded queue
+  and per-tab writer thread; the UI only enqueues. A cloned input handle
+  leaves session resize and child polling unchanged. Added cloned-input
+  roundtrip coverage and an input-queue unit test.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and
