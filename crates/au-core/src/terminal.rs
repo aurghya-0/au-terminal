@@ -368,11 +368,13 @@ impl Terminal {
         let old_cols = usize::from(self.primary.cols());
         let cursor_index = self.scrollback.len() + usize::from(self.primary.cursor().row);
         let cursor_col = usize::from(self.primary.cursor().col);
+        let cursor_pending = self.primary.wrap_pending();
 
         // All rows, oldest first: scrollback, then the screen.
         let mut all: Vec<Row> = (0..self.scrollback.len())
             .filter_map(|index| self.scrollback.line(index).cloned())
             .collect();
+        self.scrollback.clear();
         all.extend(self.primary.to_rows());
 
         // Trailing blank rows below the cursor would push real content into
@@ -385,7 +387,7 @@ impl Terminal {
 
         let width = usize::from(cols);
         let mut rewrapped: Vec<Row> = Vec::with_capacity(all.len());
-        let mut new_cursor = (0usize, 0usize);
+        let mut new_cursor = (0usize, 0usize, false);
         let mut index = 0;
         while index < all.len() {
             let start = index;
@@ -401,7 +403,9 @@ impl Terminal {
             }
             let cursor_offset = (start..=index)
                 .contains(&cursor_index)
-                .then(|| (cursor_index - start) * old_cols + cursor_col)
+                .then(|| {
+                    (cursor_index - start) * old_cols + cursor_col + usize::from(cursor_pending)
+                })
                 .map(|offset| offset.min(line.len()));
 
             // Trailing blanks are padding, not content.
@@ -418,7 +422,7 @@ impl Terminal {
         // Keep the last `rows` rows on screen; older ones return to
         // scrollback. Shrinking therefore never hides the cursor.
         let screen_rows = usize::from(rows);
-        let mut cursor_row = new_cursor.0;
+        let (mut cursor_row, cursor_col, cursor_wrap_pending) = new_cursor;
         if rewrapped.len() > screen_rows {
             let excess = rewrapped.len() - screen_rows;
             let drained: Vec<Row> = rewrapped.drain(..excess).collect();
@@ -431,9 +435,15 @@ impl Terminal {
             rewrapped.push(Row::new(vec![Cell::default(); width], false));
         }
         let cursor_row = u16::try_from(cursor_row.min(screen_rows - 1)).unwrap_or(0);
-        let cursor_col = u16::try_from(new_cursor.1).unwrap_or(0);
-        self.primary
-            .set_content(cols, rows, rewrapped, cursor_row, cursor_col);
+        let cursor_col = u16::try_from(cursor_col).unwrap_or(0);
+        self.primary.set_content(
+            cols,
+            rows,
+            rewrapped,
+            cursor_row,
+            cursor_col,
+            cursor_wrap_pending,
+        );
     }
 
     fn active(&self) -> &Screen {
@@ -861,18 +871,18 @@ fn underline_style(group: &[u16]) -> Underline {
 ///
 /// Never splits a wide character: if only one column is left before a
 /// two-column glyph, the row is padded and the glyph starts the next one.
-/// Returns the new position of the cell at index `cursor` (or of the end
-/// position when `cursor` is at/past the line length).
+/// Returns the new position `(row, col, wrap_pending)` of the cell at index
+/// `cursor` (or of the end position when `cursor` is at/past the line length).
 fn layout_line(
     rows: &mut Vec<Row>,
     line: &[Cell],
     width: usize,
     cursor: Option<usize>,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     let mut cursor_pos = None;
     if line.is_empty() {
         rows.push(Row::new(vec![Cell::default(); width], false));
-        return cursor.map(|_| (rows.len() - 1, 0));
+        return cursor.map(|_| (rows.len() - 1, 0, false));
     }
 
     // A wide character cannot fit in a one-column terminal; degrade it to
@@ -902,7 +912,7 @@ fn layout_line(
             rows.push(Row::new(std::mem::take(&mut current), true));
         }
         if cursor == Some(index) {
-            cursor_pos = Some((rows.len(), current.len()));
+            cursor_pos = Some((rows.len(), current.len(), false));
         }
         current.push(cell.clone());
         if current.len() == width {
@@ -916,9 +926,9 @@ fn layout_line(
         // One past the last cell is a valid cursor position; when the row is
         // full the cursor stays on its last column (pending wrap).
         cursor_pos = Some(if current.is_empty() {
-            (rows.len() - 1, width - 1)
+            (rows.len() - 1, width - 1, true)
         } else {
-            (rows.len(), current.len())
+            (rows.len(), current.len(), false)
         });
     }
 

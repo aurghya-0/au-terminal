@@ -289,6 +289,12 @@ Three phases:
   --xterm-checksum=334`) 294 passed, 40 known bugs, 306 failed; vttest 2.7
   menus 1–4, 6, 8–10 exercised (DA2/DECREQTPARM report exceptions; menus
   5/7/11/12 not run).
+- ✅ Audit fix #1 (2026-12-26): reflow clears the old scrollback before
+  re-pushing rewrapped overflow, so resizing no longer duplicates history.
+  Added `reflow-scrollback.vtt` fixture/snapshot.
+- ✅ Audit fix #2 (2026-12-26): resize reflow preserves pending wrap at the
+  right margin, so the next printable character wraps instead of overwriting
+  the last cell. Added `reflow-pending-wrap.vtt` fixture/snapshot.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and

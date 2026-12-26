@@ -122,6 +122,7 @@ colon form `4:2` for double underline.
 | Feature | Status |
 |---|---|
 | Primary screen reflow (soft-wrapped lines) | supported |
+| Pending wrap at the right margin | supported (preserved across reflow) |
 | Scrollback reflow | supported (rows move between screen and history) |
 | Cursor anchoring when shrinking | supported for content above the cursor |
 | Alternate screen | partial (clamped/expanded; apps redraw after the resize) |

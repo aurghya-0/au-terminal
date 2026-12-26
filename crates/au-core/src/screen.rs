@@ -263,6 +263,11 @@ impl Screen {
         self.cursor
     }
 
+    /// Whether the next printable character wraps to the next row first.
+    pub(crate) fn wrap_pending(&self) -> bool {
+        self.wrap_pending
+    }
+
     /// Active modes.
     pub fn modes(&self) -> &Modes {
         &self.modes
@@ -349,7 +354,7 @@ impl Screen {
 
     /// Replaces the whole content after a reflow. `content` must have
     /// exactly `rows` entries of `cols` cells each; margins reset and the
-    /// pending-wrap state is dropped.
+    /// cursor's pending-wrap state is restored from `wrap_pending`.
     pub(crate) fn set_content(
         &mut self,
         cols: u16,
@@ -357,6 +362,7 @@ impl Screen {
         content: Vec<Row>,
         cursor_row: u16,
         cursor_col: u16,
+        wrap_pending: bool,
     ) {
         self.cols = cols;
         self.rows = rows;
@@ -372,7 +378,7 @@ impl Screen {
         };
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
-        self.wrap_pending = false;
+        self.wrap_pending = wrap_pending;
         self.tabs = default_tabs(cols);
         self.damage_rows = vec![true; usize::from(rows)];
         self.damage_full = true;
