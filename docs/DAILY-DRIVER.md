@@ -73,8 +73,8 @@ server/terminal host and pass/fail notes per platform.
       active; switching away and back restores the prompt title; IME preedit
       clears on tab switch.
 - [ ] With mouse reporting enabled, chrome clicks (tab bar) do not send
-      terminal mouse events; terminal drag-selection crossing into the tab
-      bar clamps to row 0.
+      terminal mouse events, including a release after a tab-bar click;
+      terminal drag-selection crossing into the tab bar clamps to row 0.
 
 ### Configuration and hot reload
 - [x] Create/edit the config file (or edit a theme file referenced by

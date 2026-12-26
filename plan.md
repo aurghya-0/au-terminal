@@ -326,6 +326,10 @@ Three phases:
 - ✅ Audit fix #10 (2026-12-26): `ED 3` clears the selection through
   `set_selection`, marking the screen damaged so stale selection highlights
   are repainted. Added an interaction test.
+- ✅ Audit fix #11 (2026-12-26): mouse releases without a matching press are
+  ignored before mouse reporting/selection dispatch, so clicking the tab bar
+  and releasing over the grid no longer sends an orphan release. Added a
+  mouse-transition unit test.
 - ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
   reporting is off, wheel events on the alternate screen send Up/Down cursor
   keys (respecting application cursor mode) instead of being dropped; the

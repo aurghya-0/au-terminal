@@ -120,6 +120,20 @@ fn enqueue_input(input: &Sender<Vec<u8>>, bytes: &[u8]) {
     }
 }
 
+/// Applies a mouse press/release transition to `held`. Returns false for a
+/// release that has no matching press, which must not reach the application.
+fn update_mouse_button(held: &mut bool, pressed: bool) -> bool {
+    if pressed {
+        *held = true;
+        true
+    } else if *held {
+        *held = false;
+        true
+    } else {
+        false
+    }
+}
+
 /// Window title shown while the `ask` clipboard policy waits for an answer.
 pub(crate) const CLIPBOARD_PROMPT_TITLE: &str =
     "au — allow clipboard access? (y = allow, n = deny)";
@@ -920,8 +934,10 @@ impl WindowState {
             MouseButton::Right => Some(2),
             _ => None,
         };
-        if let Some(slot) = slot {
-            self.mouse_pressed[slot] = pressed;
+        if let Some(slot) = slot
+            && !update_mouse_button(&mut self.mouse_pressed[slot], pressed)
+        {
+            return;
         }
         if self.mouse_reporting() {
             let action = if pressed {
@@ -1083,7 +1099,7 @@ mod tests {
 
     use super::{
         CLIPBOARD_PROMPT_TITLE, MAX_DRAIN_CHUNKS, SessionId, Tab, active_after_close,
-        alternate_scroll_keys, cycle_tab_index, enqueue_input, wheel_step,
+        alternate_scroll_keys, cycle_tab_index, enqueue_input, update_mouse_button, wheel_step,
     };
 
     #[test]
@@ -1109,6 +1125,18 @@ mod tests {
         let down = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -30.0));
         assert_eq!(wheel_step(down, 20, &mut accum, 3), Some((false, 1)));
         assert!((accum + 0.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn orphan_mouse_release_is_ignored() {
+        let mut held = false;
+        assert!(!update_mouse_button(&mut held, false));
+        assert!(!held);
+        assert!(update_mouse_button(&mut held, true));
+        assert!(held);
+        assert!(update_mouse_button(&mut held, false));
+        assert!(!held);
+        assert!(!update_mouse_button(&mut held, false));
     }
 
     #[test]
