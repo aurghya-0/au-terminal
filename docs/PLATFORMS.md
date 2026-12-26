@@ -181,6 +181,10 @@ high-level platform strategy.
  ## macOS
 
 - `forkpty` behaves like Linux; the same EOF mapping applies.
+- A killed session leader can remain in the kernel's tty-drain path while a
+  pty master handle is open and its output is not being read. `Session` closes
+  its pty handles before reaping and does not block on `waitpid` in `Drop`;
+  a still-live child is reaped by a background `au-pty-reaper` thread.
 - With IME enabled, macOS routes dead keys and Option-composed characters
   through `Ime::Preedit`/`Ime::Commit`; `au-app` shows the preedit inline and
   sends the committed UTF-8 text to the shell.

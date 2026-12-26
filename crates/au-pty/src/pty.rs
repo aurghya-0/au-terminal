@@ -52,9 +52,12 @@ impl ExitStatus {
 /// Dropping the session kills the whole process tree and closes every
 /// handle.
 pub struct Session {
-    child: Child,
+    // Fields drop after `Session::drop` kills the child. Close the pty
+    // handles before reaping: on macOS a killed session leader can block in
+    // ttydrain while a master handle remains open.
     writer: PtyWriter,
     reader: Option<PtyReader>,
+    child: Child,
 }
 
 impl Session {

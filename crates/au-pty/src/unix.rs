@@ -148,11 +148,20 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if !self.reaped {
-            // Reap the child so no zombie is left behind; SIGKILL guarantees
-            // this returns promptly.
-            let _ = self.kill();
-            let _ = waitpid(self.pid, None);
+        if self.reaped {
+            return;
+        }
+        let _ = self.kill();
+        if let Ok(WaitStatus::StillAlive) = waitpid(self.pid, Some(WaitPidFlag::WNOHANG)) {
+            // On macOS a killed session leader can stay in ttydrain until its
+            // pty master closes or is drained. Reap it in the background so
+            // dropping a session never blocks.
+            let pid = self.pid;
+            let _ = std::thread::Builder::new()
+                .name("au-pty-reaper".into())
+                .spawn(move || {
+                    let _ = waitpid(pid, None);
+                });
         }
     }
 }
