@@ -332,6 +332,9 @@ Three phases:
   primary screen still scrolls scrollback and reporting apps still receive
   wheel events. Added wheel-step and cursor-key unit tests and a live Windows
   alternate-screen key probe.
+- ✅ Cross-platform CI cleanup (2026-12-26): fixture loading normalizes
+  Windows CRLF checkout line endings, and the Unix `au-pty` code has unused
+  imports/dead helpers resolved so clippy and tests pass on all three CI OSes.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and

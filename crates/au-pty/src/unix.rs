@@ -5,11 +5,11 @@
 //! may only perform async-signal-safe work before `exec`, so all strings are
 //! prepared beforehand and nothing allocates in that branch.
 
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use nix::errno::Errno;
@@ -224,7 +224,7 @@ fn os_cstring(text: &OsStr) -> io::Result<CString> {
     CString::new(text.as_bytes()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("argument contains a nul byte: {:?}", OsString::from(text)),
+            format!("argument contains a nul byte: {}", text.display()),
         )
     })
 }

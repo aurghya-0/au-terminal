@@ -68,6 +68,7 @@ pub fn default_shell() -> ShellCommand {
 /// Looks `name` up on `PATH`, returning the first existing match.
 ///
 /// On Windows `name` is expected to carry its extension (`pwsh.exe`).
+#[cfg(any(windows, test))]
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
