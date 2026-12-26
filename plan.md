@@ -334,6 +334,10 @@ Three phases:
   resizing with `Screen::resize`, preserving custom stops and adding default
   stops for newly added columns instead of resetting all stops. Added
   `reflow-tab-stops.vtt` fixture/snapshot.
+- ✅ Audit fix #13 (2026-12-26): Unix `Child` clears its PID and caches exit
+  status when reaped; `kill` is a no-op after reaping so dropping a session
+  cannot signal a reused PID, while live sessions still kill their process
+  group. Added a Unix integration test.
 - ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
   reporting is off, wheel events on the alternate screen send Up/Down cursor
   keys (respecting application cursor mode) instead of being dropped; the

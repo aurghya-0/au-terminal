@@ -118,6 +118,9 @@ high-level platform strategy.
 
 - Pty master reads return `EIO` after the slave side closes; `au-pty` treats
   it as EOF (same as macOS does with its own error).
+- Reaping a Unix child clears its stored PID before session drop, so a reused
+  PID is never signalled; dropping a live session still SIGKILLs its process
+  group.
 - X11 vs Wayland differences (clipboard, fractional scaling) are handled at
   the `winit` level in `au-app`; test both. Under fractional Wayland scaling,
   `au-app` consumes winit's fractional scale factor and physical size in both
@@ -185,6 +188,8 @@ high-level platform strategy.
   pty master handle is open and its output is not being read. `Session` closes
   its pty handles before reaping and does not block on `waitpid` in `Drop`;
   a still-live child is reaped by a background `au-pty-reaper` thread.
+- Reaped children clear their PID before session drop, so drop only signals a
+  still-live child.
 - With IME enabled, macOS routes dead keys and Option-composed characters
   through `Ime::Preedit`/`Ime::Commit`; `au-app` shows the preedit inline and
   sends the committed UTF-8 text to the shell.

@@ -12,8 +12,8 @@
 //! - [`Session::write_all`] / [`Session::resize`] feed input and window size
 //!   back to the terminal, and [`Child`] observes the process.
 //!
-//! Dropping a [`Session`] kills the whole process tree and releases every
-//! handle.
+//! Dropping a [`Session`] kills any still-live process tree and releases
+//! every handle.
 
 // This crate is the one place allowed to call platform APIs. Each `unsafe`
 // block documents why it is sound.

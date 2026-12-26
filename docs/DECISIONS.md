@@ -30,9 +30,10 @@ event loop can be woken without an unbounded event queue.
 reader thread to lock the writer); unbounded channel (violates the bounded
 memory rule); async IO (rejected by plan §4).
 
-**Consequences:** `Session::drop` kills the process tree before handles
+**Consequences:** `Session::drop` kills a live process tree before handles
 close. On Windows the tree is a kill-on-close job object; on Unix the child is
-a session leader and gets a group SIGKILL.
+a session leader and gets a group SIGKILL. Reaping a Unix child clears its
+stored PID, so a later drop never signals a reused process.
 
 ---
 

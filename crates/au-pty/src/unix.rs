@@ -106,40 +106,59 @@ impl Writer {
 
 /// The shell process; `forkpty` makes it a session and process-group leader.
 pub(crate) struct Child {
-    pid: Pid,
-    reaped: bool,
+    /// Cleared once `waitpid` has reaped the child, so a reused PID is never
+    /// signalled.
+    pid: Option<Pid>,
+    status: Option<ExitStatus>,
 }
 
 impl Child {
     pub(crate) fn pid(&self) -> u32 {
-        self.pid.as_raw().cast_unsigned()
+        self.pid.map_or(0, |pid| pid.as_raw().cast_unsigned())
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        match waitpid(self.pid, Some(WaitPidFlag::WNOHANG)).map_err(nix_err)? {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        let pid = self.pid.expect("unreaped child has a pid");
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)).map_err(nix_err)? {
             WaitStatus::StillAlive => Ok(None),
             status => {
-                self.reaped = true;
-                Ok(Some(exit_status(status)))
+                let status = exit_status(status);
+                self.reaped(status);
+                Ok(Some(status))
             }
         }
     }
 
     pub(crate) fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = waitpid(self.pid, None).map_err(nix_err)?;
-        self.reaped = true;
-        Ok(exit_status(status))
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        let pid = self.pid.expect("unreaped child has a pid");
+        let status = exit_status(waitpid(pid, None).map_err(nix_err)?);
+        self.reaped(status);
+        Ok(status)
+    }
+
+    fn reaped(&mut self, status: ExitStatus) {
+        self.pid = None;
+        self.status = Some(status);
     }
 
     pub(crate) fn kill(&mut self) -> io::Result<()> {
+        let Some(pid) = self.pid else {
+            return Ok(());
+        };
         // The shell leads its own session and process group, so the group
         // signal reaches its jobs as well. A missing group just means the
         // shell already exited.
-        match killpg(self.pid, Signal::SIGKILL) {
+        match killpg(pid, Signal::SIGKILL) {
             Ok(()) | Err(Errno::ESRCH) => {}
             Err(err) => return Err(nix_err(err)),
         }
-        match kill(self.pid, Signal::SIGKILL) {
+        match kill(pid, Signal::SIGKILL) {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
             Err(err) => Err(nix_err(err)),
         }
@@ -148,15 +167,16 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if self.reaped {
+        if self.pid.is_none() {
             return;
         }
         let _ = self.kill();
-        if let Ok(WaitStatus::StillAlive) = waitpid(self.pid, Some(WaitPidFlag::WNOHANG)) {
+        if let Some(pid) = self.pid
+            && let Ok(WaitStatus::StillAlive) = waitpid(pid, Some(WaitPidFlag::WNOHANG))
+        {
             // On macOS a killed session leader can stay in ttydrain until its
             // pty master closes or is drained. Reap it in the background so
             // dropping a session never blocks.
-            let pid = self.pid;
             let _ = std::thread::Builder::new()
                 .name("au-pty-reaper".into())
                 .spawn(move || {
@@ -201,8 +221,8 @@ pub(crate) fn spawn(size: PtySize, command: &ShellCommand) -> io::Result<Spawned
                 reader,
                 writer,
                 child: Child {
-                    pid: child,
-                    reaped: false,
+                    pid: Some(child),
+                    status: None,
                 },
             })
         }

@@ -58,6 +58,26 @@ fn wait_for_exit(session: &mut Session, timeout: Duration) -> ExitStatus {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn reaped_child_pid_is_cleared_before_session_drop() {
+    let command = ShellCommand::new("/bin/sh").arg("-c").arg("exit 0");
+    let mut session = Session::spawn(PtySize::new(24, 80), &command).expect("spawn in pty");
+    let status = wait_for_exit(&mut session, TIMEOUT);
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    let pid = session.child().pid();
+    if pid == 0 {
+        drop(session);
+    } else {
+        // Avoid exercising the buggy drop-time signal while this test fails.
+        std::mem::forget(session);
+    }
+    assert_eq!(
+        pid, 0,
+        "a reaped child must clear its pid so drop cannot signal a reused process"
+    );
+}
+
 #[test]
 fn interactive_shell_roundtrip() {
     let Some((mut session, _chunks, _first)) =

@@ -49,8 +49,8 @@ impl ExitStatus {
 
 /// A live pseudo terminal with a child process attached to it.
 ///
-/// Dropping the session kills the whole process tree and closes every
-/// handle.
+/// Dropping a live session kills the whole process tree and closes every
+/// handle. A child that was already reaped is not signalled again.
 pub struct Session {
     // Fields drop after `Session::drop` kills the child. Close the pty
     // handles before reaping: on macOS a killed session leader can block in
@@ -118,9 +118,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Kill the process tree *before* the pty handles close: on Windows
-        // the job object owns the tree, on Unix closing the master would
-        // only hang up the session.
+        // Kill a still-live process tree *before* the pty handles close: on
+        // Windows the job object owns the tree, on Unix closing the master
+        // would only hang up the session.
         let _ = self.child.kill();
     }
 }
@@ -178,7 +178,7 @@ pub struct Child {
 }
 
 impl Child {
-    /// Process id of the child.
+    /// Process id of the child, or 0 on Unix after it has been reaped.
     pub fn pid(&self) -> u32 {
         self.inner.pid()
     }
