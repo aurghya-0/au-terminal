@@ -12,7 +12,7 @@ behavior; this table is the human-readable index.
 |---|---|---|
 | `BEL` (0x07) | Bell | partial (ignored, no audio/visual bell yet) |
 | `BS` (0x08) | Backspace | supported |
-| `HT` (0x09) | Tab | supported (stops every 8, settable via `HTS`/`TBC`) |
+| `HT` (0x09) | Tab | supported (stops every 8, settable via `HTS`/`TBC`, preserved across resize/reflow) |
 | `LF`/`VT`/`FF` (0x0A-0x0C) | Line feed | supported |
 | `CR` (0x0D) | Carriage return | supported |
 | `SO`/`SI` | Charset shift (G1/G0) | supported (ASCII and DEC graphics) |

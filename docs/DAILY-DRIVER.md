@@ -42,8 +42,9 @@ server/terminal host and pass/fail notes per platform.
       windows; Wayland and macOS bundle/desktop icons are verified with M7
       packaging.
 - [ ] Resize the window: grid reflows, cursor stays visible, wide glyphs are
-      not split, prompt remains usable. Move the window between monitors with
-      different scaling (100%/125%/150%) and verify font/cell size follows.
+      not split, custom tab stops survive reflow, and the prompt remains
+      usable. Move the window between monitors with different scaling
+      (100%/125%/150%) and verify font/cell size follows.
 
  ### Tabs and windows
 - [x] Tab bar occupies the top row and shows one segment per tab with its

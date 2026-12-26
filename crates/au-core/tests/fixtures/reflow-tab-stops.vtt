@@ -1,0 +1,3 @@
+#! size=5x2
+\e[3g\e[5G\eH\R12x2
+\e[1G\tA\tB

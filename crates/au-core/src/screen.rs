@@ -316,13 +316,7 @@ impl Screen {
         self.scroll_bottom = rows - 1;
         self.wrap_pending = false;
         self.wrapped = vec![false; usize::from(rows)];
-        // Tab stops default to every 8 columns; resizing keeps existing ones
-        // and adds defaults for new columns.
-        let old = self.tabs.len();
-        self.tabs.resize(usize::from(cols), false);
-        for (col, stop) in self.tabs.iter_mut().enumerate().skip(old) {
-            *stop = col % 8 == 0;
-        }
+        self.resize_tabs(cols);
         // Truncation can split a wide character at the right edge.
         for row in 0..rows {
             self.sanitize_row(row);
@@ -379,9 +373,18 @@ impl Screen {
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.wrap_pending = wrap_pending;
-        self.tabs = default_tabs(cols);
+        self.resize_tabs(cols);
         self.damage_rows = vec![true; usize::from(rows)];
         self.damage_full = true;
+    }
+
+    /// Keeps existing tab stops and adds defaults for new columns.
+    fn resize_tabs(&mut self, cols: u16) {
+        let old = self.tabs.len();
+        self.tabs.resize(usize::from(cols), false);
+        for (col, stop) in self.tabs.iter_mut().enumerate().skip(old) {
+            *stop = col % 8 == 0;
+        }
     }
 
     /// Fills the whole screen with `ch` and homes the cursor (`DECALN`).

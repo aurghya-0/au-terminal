@@ -330,6 +330,10 @@ Three phases:
   ignored before mouse reporting/selection dispatch, so clicking the tab bar
   and releasing over the grid no longer sends an orphan release. Added a
   mouse-transition unit test.
+- ✅ Audit fix #12 (2026-12-26): reflow `set_content` now shares tab-stop
+  resizing with `Screen::resize`, preserving custom stops and adding default
+  stops for newly added columns instead of resetting all stops. Added
+  `reflow-tab-stops.vtt` fixture/snapshot.
 - ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
   reporting is off, wheel events on the alternate screen send Up/Down cursor
   keys (respecting application cursor mode) instead of being dropped; the
