@@ -64,6 +64,9 @@ enum WhichScreen {
 pub struct Terminal {
     parser: vte::Parser,
     osc_scan: OscScan,
+    /// True once the scanner dropped bytes of an oversized OSC; its dispatch
+    /// is ignored so a truncated prefix cannot pass for the full string.
+    osc_truncated: bool,
     primary: Screen,
     alternate: Screen,
     active: WhichScreen,
@@ -94,6 +97,7 @@ impl Terminal {
         Self {
             parser: vte::Parser::new(),
             osc_scan: OscScan::Normal,
+            osc_truncated: false,
             primary: Screen::new(cols, rows),
             alternate: Screen::new(cols, rows),
             active: WhichScreen::Primary,
@@ -175,6 +179,7 @@ impl Terminal {
                         bytes = &bytes[take..];
                     }
                     if take < terminator {
+                        self.osc_truncated = true;
                         self.osc_scan = OscScan::Discarding;
                     } else if bytes.is_empty() {
                         self.osc_scan = OscScan::OscString(len + take);
@@ -1222,6 +1227,9 @@ impl Perform for Terminal {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if std::mem::take(&mut self.osc_truncated) {
+            return;
+        }
         self.flush_pending();
         let Some((kind, rest)) = params.split_first() else {
             return;
@@ -1326,7 +1334,7 @@ fn component(value: u16) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{OSC_BUFFER_BYTES, Terminal};
+    use super::Terminal;
     use crate::Cell;
 
     fn run(input: &str, cols: u16, rows: u16) -> String {
@@ -1418,11 +1426,26 @@ mod tests {
         }
         assert_eq!(terminal.title(), "");
         terminal.advance(b"\x07");
-        assert_ne!(terminal.title(), "");
-        assert!(terminal.title().len() <= OSC_BUFFER_BYTES);
-        assert!(terminal.title().bytes().all(|byte| byte == b'x'));
+        assert_eq!(terminal.title(), "");
         terminal.advance(b"\x1b]0;after\x07");
         assert_eq!(terminal.title(), "after");
+    }
+
+    #[test]
+    fn oversized_osc_52_is_dropped_not_truncated() {
+        let mut terminal = Terminal::new(10, 2, 0);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\x1b]52;cccccccccccc;");
+        let payload =
+            crate::clipboard::encode_base64(&vec![b'x'; crate::clipboard::MAX_CLIPBOARD_BYTES]);
+        assert_eq!(payload.len(), crate::clipboard::MAX_CLIPBOARD_BASE64);
+        stream.extend_from_slice(payload.as_bytes());
+        stream.push(b'A');
+        stream.push(0x07);
+        terminal.advance(&stream);
+        assert_eq!(terminal.clipboard_requests(), []);
+        terminal.advance(b"\x1b]2;ok\x07");
+        assert_eq!(terminal.title(), "ok");
     }
 
     #[test]

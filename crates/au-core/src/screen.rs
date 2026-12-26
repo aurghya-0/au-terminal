@@ -878,7 +878,9 @@ impl Screen {
         let old_row = self.cursor.row;
         self.wrap_pending = false;
         let scrolled = if self.cursor.row == self.scroll_bottom {
-            self.scroll_up(1).into_iter().next()
+            let mut leaving = None;
+            self.scroll_up_into(1, |row| leaving = Some(row));
+            leaving
         } else {
             if self.cursor.row + 1 < self.rows {
                 self.cursor.row += 1;
@@ -907,21 +909,24 @@ impl Screen {
     /// screen, oldest first, when the region covers the whole screen
     /// (candidates for scrollback).
     pub(crate) fn scroll_up(&mut self, n: u16) -> Vec<Row> {
+        let mut leaving = Vec::new();
+        self.scroll_up_into(n, |row| leaving.push(row));
+        leaving
+    }
+
+    /// Scrolls up by `n` lines, handing each leaving row to `emit` without
+    /// allocating when the row is not needed.
+    fn scroll_up_into(&mut self, n: u16, mut emit: impl FnMut(Row)) {
         let region = self.scroll_bottom - self.scroll_top + 1;
         let n = n.max(1).min(region);
         let cols = usize::from(self.cols);
         let top = usize::from(self.scroll_top);
         let bottom = usize::from(self.scroll_bottom);
         let full = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows;
-        let mut leaving = if full {
-            Vec::with_capacity(usize::from(n))
-        } else {
-            Vec::new()
-        };
         let blank = self.blank();
         for _ in 0..n {
             if full {
-                leaving.push(Row {
+                emit(Row {
                     cells: self.cells[top * cols..(top + 1) * cols].to_vec(),
                     wrapped: self.wrapped[top],
                 });
@@ -934,7 +939,6 @@ impl Screen {
         for row in top..=bottom {
             self.touch(u16::try_from(row).unwrap_or(u16::MAX));
         }
-        leaving
     }
 
     /// Scrolls the region down by `n` lines.
