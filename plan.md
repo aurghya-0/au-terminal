@@ -353,6 +353,10 @@ Three phases:
   `Scrollback::is_empty`, `au-core::DEFAULT_SCROLLBACK` and the direct
   `fontdb` dependency, and made `open.rs` reuse `au_core::MAX_HYPERLINK_URI`
   with a boundary test.
+- ✅ Audit fix #18 (2026-12-26): extracted window/renderer-free dispatch
+  decisions into `au-app::dispatch` (bounded drain batches, mouse button state
+  and routing, config reload loading/override/prompt policy) and added unit
+  tests, leaving the app and window event handlers as thin wiring.
 - ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
   reporting is off, wheel events on the alternate screen send Up/Down cursor
   keys (respecting application cursor mode) instead of being dropped; the

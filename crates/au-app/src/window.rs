@@ -16,14 +16,13 @@ use au_core::{ClipboardRequest, MouseMode, Terminal};
 use au_input::{Key, KeyModes, Modifiers, MouseAction, MouseButton, MouseEvent, NamedKey};
 use au_pty::{ExitStatus, PtyInput, PtySize, Session};
 use au_render::{Preedit, Renderer};
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta};
 use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, Window};
 
-use crate::input;
-use crate::open;
+use crate::{dispatch, input, open};
 
 /// Time the cursor stays in each blink phase (xterm's default is 530 ms).
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
@@ -120,20 +119,6 @@ fn enqueue_input(input: &Sender<Vec<u8>>, bytes: &[u8]) {
     }
 }
 
-/// Applies a mouse press/release transition to `held`. Returns false for a
-/// release that has no matching press, which must not reach the application.
-fn update_mouse_button(held: &mut bool, pressed: bool) -> bool {
-    if pressed {
-        *held = true;
-        true
-    } else if *held {
-        *held = false;
-        true
-    } else {
-        false
-    }
-}
-
 /// Window title shown while the `ask` clipboard policy waits for an answer.
 pub(crate) const CLIPBOARD_PROMPT_TITLE: &str =
     "au — allow clipboard access? (y = allow, n = deny)";
@@ -220,8 +205,6 @@ impl Tab {
     /// arrived, whether the pty channel disconnected, and whether more output
     /// remains queued.
     pub(crate) fn drain_pending(&mut self) -> (bool, bool, bool) {
-        let mut changed = false;
-        let mut disconnected = false;
         let Self {
             output,
             input,
@@ -231,27 +214,17 @@ impl Tab {
         let Some(output) = output else {
             return (false, false, false);
         };
-        for _ in 0..MAX_DRAIN_CHUNKS {
-            match output.try_recv() {
-                Ok(chunk) => {
-                    changed = true;
-                    terminal.advance(&chunk);
-                    if !terminal.responses().is_empty() {
-                        if let Some(input) = input.as_ref() {
-                            enqueue_input(input, terminal.responses());
-                        }
-                        terminal.clear_responses();
-                    }
+        let input = input.as_ref();
+        let batch = dispatch::drain_batch(output, MAX_DRAIN_CHUNKS, |chunk| {
+            terminal.advance(chunk);
+            if !terminal.responses().is_empty() {
+                if let Some(input) = input {
+                    enqueue_input(input, terminal.responses());
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
+                terminal.clear_responses();
             }
-        }
-        let has_more = !disconnected && !output.is_empty();
-        (changed, disconnected, has_more)
+        });
+        (batch.changed, batch.disconnected, batch.has_more)
     }
 
     /// Short label shown in the tab bar.
@@ -935,7 +908,7 @@ impl WindowState {
             _ => None,
         };
         if let Some(slot) = slot
-            && !update_mouse_button(&mut self.mouse_pressed[slot], pressed)
+            && !dispatch::update_mouse_button(&mut self.mouse_pressed[slot], pressed)
         {
             return;
         }
@@ -1099,7 +1072,7 @@ mod tests {
 
     use super::{
         CLIPBOARD_PROMPT_TITLE, MAX_DRAIN_CHUNKS, SessionId, Tab, active_after_close,
-        alternate_scroll_keys, cycle_tab_index, enqueue_input, update_mouse_button, wheel_step,
+        alternate_scroll_keys, cycle_tab_index, enqueue_input, wheel_step,
     };
 
     #[test]
@@ -1125,18 +1098,6 @@ mod tests {
         let down = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -30.0));
         assert_eq!(wheel_step(down, 20, &mut accum, 3), Some((false, 1)));
         assert!((accum + 0.25).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn orphan_mouse_release_is_ignored() {
-        let mut held = false;
-        assert!(!update_mouse_button(&mut held, false));
-        assert!(!held);
-        assert!(update_mouse_button(&mut held, true));
-        assert!(held);
-        assert!(update_mouse_button(&mut held, false));
-        assert!(!held);
-        assert!(!update_mouse_button(&mut held, false));
     }
 
     #[test]

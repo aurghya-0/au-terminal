@@ -7,6 +7,7 @@
 //! event loop.
 
 mod clipboard;
+mod dispatch;
 mod icon;
 mod input;
 mod open;
@@ -57,7 +58,7 @@ pub struct Overrides {
 }
 
 impl Overrides {
-    fn apply(&self, config: &mut Config) {
+    pub(crate) fn apply(&self, config: &mut Config) {
         if let Some(shell) = &self.shell {
             config.general.shell = Some(shell.clone());
         }
@@ -197,21 +198,17 @@ impl App {
     /// capacity take effect on next launch (or new tabs).
     fn reload_config(&mut self) {
         while self.config_events.try_recv().is_ok() {}
-        let loaded = match &self.config_path {
-            Some(path) => Config::load_file(path),
-            None => au_config::load(None),
-        };
-        let mut new_config = match loaded {
-            Ok(config) => config,
-            Err(err) => {
-                tracing::warn!(%err, "config reload failed; keeping current configuration");
-                // The watch may have been on an ancestor directory waiting
-                // for this path to appear; re-arm against the current state.
-                self.start_config_watcher();
-                return;
-            }
-        };
-        self.overrides.apply(&mut new_config);
+        let new_config =
+            match dispatch::load_reloaded_config(self.config_path.as_deref(), &self.overrides) {
+                Ok(config) => config,
+                Err(err) => {
+                    tracing::warn!(%err, "config reload failed; keeping current configuration");
+                    // The watch may have been on an ancestor directory waiting
+                    // for this path to appear; re-arm against the current state.
+                    self.start_config_watcher();
+                    return;
+                }
+            };
         let previous = std::mem::replace(&mut self.config, new_config);
         let settings = renderer_config(&self.config);
         let option_as_meta = self.config.general.option_as_meta;
@@ -225,8 +222,7 @@ impl App {
             ws.update_blink_config(cursor_blink, was_cursor_blink);
             ws.on_config_reload();
         }
-        if self.config.clipboard.osc52 != Osc52Policy::Ask {
-            let allow = self.config.clipboard.osc52 == Osc52Policy::Allow;
+        if let Some(allow) = dispatch::clipboard_prompt_answer(self.config.clipboard.osc52) {
             let prompts: Vec<(WindowId, usize)> = self
                 .windows
                 .iter()
@@ -591,30 +587,27 @@ impl App {
         let tab_hit = ws.tab_under_pointer();
         let selecting = ws.is_selecting();
         let mouse_reporting = ws.mouse_reporting();
-        if state == ElementState::Pressed && button == MouseButton::Left {
-            if let Some(index) = tab_hit {
-                self.switch_tab(window_id, index);
-                return;
-            }
-        } else if tab_hit.is_some() && !selecting {
-            return;
-        }
-        if should_paste_primary_on_middle_click(
-            PRIMARY_SELECTION,
-            mouse_reporting,
-            selecting,
-            button,
+        match dispatch::route_mouse(
             state,
+            button,
+            tab_hit,
+            selecting,
+            mouse_reporting,
+            PRIMARY_SELECTION,
         ) {
-            self.paste_selection(window_id, ClipboardSelection::Primary);
-            return;
-        }
-        if let Some(ws) = self.windows.get_mut(&window_id) {
-            ws.handle_mouse_input(state, button);
-        }
-        if should_update_primary_on_left_release(PRIMARY_SELECTION, mouse_reporting, button, state)
-        {
-            self.update_primary_selection(window_id);
+            dispatch::MouseRoute::SwitchTab(index) => self.switch_tab(window_id, index),
+            dispatch::MouseRoute::Ignore => {}
+            dispatch::MouseRoute::PastePrimary => {
+                self.paste_selection(window_id, ClipboardSelection::Primary);
+            }
+            dispatch::MouseRoute::Terminal { update_primary } => {
+                if let Some(ws) = self.windows.get_mut(&window_id) {
+                    ws.handle_mouse_input(state, button);
+                }
+                if update_primary {
+                    self.update_primary_selection(window_id);
+                }
+            }
         }
     }
 
@@ -882,36 +875,6 @@ fn apply_option_as_meta(window: &Window, mode: OptionAsMeta) {
 #[cfg(not(target_os = "macos"))]
 fn apply_option_as_meta(_window: &Window, _mode: OptionAsMeta) {}
 
-/// Whether a middle-button press should paste the X11 `PRIMARY` selection
-/// instead of reaching the terminal application.
-fn should_paste_primary_on_middle_click(
-    primary_supported: bool,
-    mouse_reporting: bool,
-    selecting: bool,
-    button: MouseButton,
-    state: ElementState,
-) -> bool {
-    primary_supported
-        && !mouse_reporting
-        && !selecting
-        && button == MouseButton::Middle
-        && state == ElementState::Pressed
-}
-
-/// Whether a left-button release should publish the terminal selection to
-/// the X11 `PRIMARY` selection.
-fn should_update_primary_on_left_release(
-    primary_supported: bool,
-    mouse_reporting: bool,
-    button: MouseButton,
-    state: ElementState,
-) -> bool {
-    primary_supported
-        && !mouse_reporting
-        && button == MouseButton::Left
-        && state == ElementState::Released
-}
-
 /// Window title shown after the shell exits and its output drained.
 fn shell_exit_title(status: ExitStatus) -> String {
     match status.code() {
@@ -988,6 +951,8 @@ mod tests {
 
     use super::{
         ExitStatus, Overrides, default_shell, renderer_config, shell_command, shell_exit_title,
+    };
+    use crate::dispatch::{
         should_paste_primary_on_middle_click, should_update_primary_on_left_release,
     };
 
