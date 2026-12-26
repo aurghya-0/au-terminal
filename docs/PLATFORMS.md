@@ -118,6 +118,9 @@ high-level platform strategy.
 
 - Pty master reads return `EIO` after the slave side closes; `au-pty` treats
   it as EOF (same as macOS does with its own error).
+- Unix spawn resolves a bare program name on `PATH` in the parent before
+  `forkpty`; the child calls `execv` with a prebuilt argv array, so no
+  allocating libc helper runs after the fork.
 - Reaping a Unix child clears its stored PID before session drop, so a reused
   PID is never signalled; dropping a live session still SIGKILLs its process
   group.

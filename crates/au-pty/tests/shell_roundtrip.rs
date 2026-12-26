@@ -60,6 +60,33 @@ fn wait_for_exit(session: &mut Session, timeout: Duration) -> ExitStatus {
 
 #[cfg(unix)]
 #[test]
+fn bare_program_name_is_resolved_before_fork() {
+    let command = ShellCommand::new("sh")
+        .arg("-c")
+        .arg("printf au-resolved-marker");
+    let mut session = Session::spawn(PtySize::new(24, 80), &command).expect("spawn in pty");
+    let reader = session.take_reader().expect("reader was not taken yet");
+    let (chunks, _thread) = spawn_reader(reader, DEFAULT_CAPACITY);
+    let mut output = Vec::new();
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        match chunks.recv_timeout(Duration::from_millis(250)) {
+            Ok(chunk) => output.extend_from_slice(&chunk),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    let status = wait_for_exit(&mut session, TIMEOUT);
+    assert!(status.success(), "unexpected exit status: {status:?}");
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("au-resolved-marker"),
+        "bare PATH program produced: {text:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn reaped_child_pid_is_cleared_before_session_drop() {
     let command = ShellCommand::new("/bin/sh").arg("-c").arg("exit 0");
     let mut session = Session::spawn(PtySize::new(24, 80), &command).expect("spawn in pty");

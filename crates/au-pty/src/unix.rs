@@ -1,16 +1,18 @@
-//! Unix pseudo terminal implementation (`forkpty` + `execvp`).
+//! Unix pseudo terminal implementation (`forkpty` + `execv`).
 //!
 //! `forkpty` gives the child a fresh session with the pty slave as its
 //! controlling terminal and as stdin/stdout/stderr. After the fork the child
-//! may only perform async-signal-safe work before `exec`, so all strings are
-//! prepared beforehand and nothing allocates in that branch.
+//! may only perform async-signal-safe work before `exec`, so all strings,
+//! PATH resolution and the argv pointer array are prepared beforehand and
+//! nothing allocates in that branch.
 
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
 use nix::pty::{ForkptyResult, Winsize, forkpty};
@@ -196,16 +198,20 @@ pub(crate) fn spawn(size: PtySize, command: &ShellCommand) -> io::Result<Spawned
     };
 
     // Prepare the exec data before forking: the child must not allocate.
-    let program = path_cstring(&command.program)?;
-    let mut args: Vec<CString> = Vec::with_capacity(command.args.len() + 1);
-    args.push(program.clone());
+    let resolved = resolve_program(&command.program);
+    let program = path_cstring(&resolved)?;
+    let mut c_args: Vec<CString> = Vec::with_capacity(command.args.len() + 1);
+    c_args.push(program.clone());
     for arg in &command.args {
-        args.push(os_cstring(OsStr::new(arg))?);
+        c_args.push(os_cstring(OsStr::new(arg))?);
     }
+    let mut argv: Vec<*const nix::libc::c_char> = c_args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null());
     let cwd = command.cwd.as_deref().map(path_cstring).transpose()?;
 
-    // SAFETY: in the child branch below only chdir/execvp/_exit run, which are
-    // async-signal-safe; every string was allocated before the fork.
+    // SAFETY: in the child branch below only chdir/execv/_exit run, which are
+    // async-signal-safe; every string and the argv pointer array were
+    // allocated before the fork.
     let result = unsafe { forkpty(&winsize, None) }.map_err(nix_err)?;
 
     match result {
@@ -234,13 +240,32 @@ pub(crate) fn spawn(size: PtySize, command: &ShellCommand) -> io::Result<Spawned
                     unsafe { nix::libc::_exit(126) };
                 }
             }
-            // Only returns on failure.
-            let _ = nix::unistd::execvp(&program, &args);
+            // SAFETY: `program` and the null-terminated `argv` array were
+            // prepared before the fork; only returns on failure.
+            unsafe { nix::libc::execv(program.as_ptr(), argv.as_ptr()) };
             // SAFETY: `_exit` is async-signal-safe and skips atexit handlers
             // inherited from the parent.
             unsafe { nix::libc::_exit(127) }
         }
     }
+}
+
+/// Resolves a bare program name on `PATH` before forking so the child can
+/// call `execv` directly.
+fn resolve_program(program: &Path) -> PathBuf {
+    if program.as_os_str().as_bytes().contains(&b'/') {
+        return program.to_path_buf();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(program);
+        let executable = std::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+        if executable {
+            return candidate;
+        }
+    }
+    program.to_path_buf()
 }
 
 /// Converts a path to a C string.
