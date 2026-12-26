@@ -44,6 +44,26 @@ pub(crate) fn cluster_width(text: &str) -> u8 {
     u8::try_from(text.width().min(2)).unwrap_or(1)
 }
 
+/// Maximum bytes kept after a cell's leading character (combining marks,
+/// joiners, variation selectors and trailing emoji components).
+pub(crate) const MAX_EXTRA_BYTES: usize = 64;
+
+/// Longest prefix of `text` within `budget` bytes, never splitting a char.
+pub(crate) fn extra_prefix(text: &str, budget: usize) -> &str {
+    if text.len() <= budget {
+        return text;
+    }
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
 /// A color as set by SGR.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Color {
@@ -208,17 +228,18 @@ impl Cell {
         let mut chars = text.chars();
         let ch = chars.next().unwrap_or(' ');
         let rest = chars.as_str();
-        let extra = (!rest.is_empty()).then(|| Box::new(rest.to_string()));
-        Self {
+        let mut cell = Self {
             ch,
             fg: pen.fg,
             bg: pen.bg,
             attrs: pen.attrs,
             wide_tail: false,
-            extra,
+            extra: None,
             width: cluster_width(text),
             link: pen.link.clone(),
-        }
+        };
+        cell.push_extra(rest);
+        cell
     }
 
     /// Reconstructs the full grapheme cluster stored in this cell.
@@ -234,6 +255,11 @@ impl Cell {
 
     /// Appends text to this cell's cluster, keeping the cell's width.
     pub(crate) fn push_extra(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let used = self.extra.as_ref().map_or(0, |extra| extra.len());
+        let text = extra_prefix(text, MAX_EXTRA_BYTES.saturating_sub(used));
         if text.is_empty() {
             return;
         }

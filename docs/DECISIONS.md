@@ -1075,3 +1075,57 @@ compatible).
 fixture and existing fixtures/proptests cover the new behaviors. The 306
 esctest assertion failures remain documented exceptions; visual review of
 vttest screen dumps remains a manual release check.
+
+---
+
+## 0023: PTY input writes run on a per-tab writer thread
+
+**Date:** 2026-12-26 · **Milestone:** M7
+
+**Context:** The UI event loop called blocking `write_all` on the pty master.
+A child that stopped reading stdin could fill the pipe buffer and freeze the
+UI on input, paste or query replies.
+
+**Decision:** Each tab clones the pty input pipe and hands it to a background
+writer thread fed by a bounded queue. UI writes and terminal responses only
+enqueue bytes; excess input is dropped with a debug log instead of blocking.
+The original session keeps its writer for resize and child polling, and the
+queue is dropped before the session when a tab closes.
+
+**Alternatives:** Non-blocking pty handles with writable-event handling
+(rejected: more platform-specific state in the event loop); unbounded writer
+queues (rejected: memory growth when the child stops reading); queueing
+resize behind input writes (rejected: resize would wait on a blocked input
+write).
+
+**Tests and consequences:** `shell_roundtrip` writes through a cloned input
+handle; `au-app` tests cover bounded drain and input-queue overflow. Live
+OS stress testing of a non-reading child remains a manual check.
+
+---
+
+## 0024: Alternate-screen wheel scrolls with cursor keys
+
+**Date:** 2026-12-26 · **Milestone:** M7
+
+**Context:** On the primary screen, wheel input with mouse reporting off
+scrolls scrollback. On the alternate screen there is no scrollback, so wheel
+events were dropped whenever an app such as `less` or `vim` had not enabled
+mouse reporting. Users expect the wheel to scroll alternate-screen apps.
+
+**Decision:** With mouse reporting off on the alternate screen, translate
+wheel input into `Up`/`Down` cursor keys, repeating for the configured wheel
+line count and respecting application cursor mode (`DECCKM`). Mouse-reporting
+apps keep receiving wheel mouse events; the primary screen keeps scrolling
+scrollback.
+
+**Alternatives:** xterm mode 1007 gating (rejected: no current consumer and
+xterm's alternate scroll is on by default); sending keys even when mouse
+reporting is enabled (rejected: apps asked for wheel mouse events); one
+key per wheel event regardless of `wheel_scroll_lines` (rejected: ignores the
+configured scroll amount).
+
+**Tests and consequences:** Unit tests cover wheel-step conversion and cursor
+key encoding; a live Windows alternate-screen key probe logged the expected
+cursor keys. Alternate-screen apps that do not respond to cursor keys remain
+unaffected by design.

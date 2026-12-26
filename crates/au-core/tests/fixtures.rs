@@ -108,7 +108,10 @@ fn fixtures() {
     assert!(!paths.is_empty(), "no .vtt fixtures in {dir:?}");
 
     for path in paths {
-        let source = fs::read_to_string(&path).expect("fixture is UTF-8 text");
+        // Normalize Windows checkout line endings so fixtures are portable.
+        let source = fs::read_to_string(&path)
+            .expect("fixture is UTF-8 text")
+            .replace("\r\n", "\n");
         let (input, cols, rows, scrollback) = match source.split_once('\n') {
             Some((header, rest)) if header.starts_with("#!") => {
                 let (cols, rows, scrollback) = parse_directive(header);

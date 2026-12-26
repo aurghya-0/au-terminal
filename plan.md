@@ -289,6 +289,54 @@ Three phases:
   --xterm-checksum=334`) 294 passed, 40 known bugs, 306 failed; vttest 2.7
   menus 1–4, 6, 8–10 exercised (DA2/DECREQTPARM report exceptions; menus
   5/7/11/12 not run).
+- ✅ Audit fix #1 (2026-12-26): reflow clears the old scrollback before
+  re-pushing rewrapped overflow, so resizing no longer duplicates history.
+  Added `reflow-scrollback.vtt` fixture/snapshot.
+- ✅ Audit fix #2 (2026-12-26): resize reflow preserves pending wrap at the
+  right margin (including a trailing space that filled the margin), so the
+  next printable character wraps instead of overwriting the last cell. Added
+  `reflow-pending-wrap.vtt` and `reflow-pending-wrap-space.vtt`
+  fixtures/snapshots.
+- ✅ Audit fix #3 (2026-12-26): semicolon truecolor SGR consumes at most its
+  own four parameters, so trailing attributes no longer corrupt the color.
+  Added `sgr-colors-trailing.vtt` fixture/snapshot.
+- ✅ Audit fix #4 (2026-12-26): multi-line `CSI Ps S` moves every row that
+  leaves the full screen into scrollback instead of dropping all but the
+  first. Added `scroll-up-multi.vtt` fixture/snapshot.
+- ✅ Audit fix #5 (2026-12-26): cell grapheme clusters cap stored extra bytes
+  at 64, dropping further marks before they can grow memory or joined strings
+  without bound. Added `combining-cap.vtt` fixture/snapshot and unit test.
+- ✅ Audit fix #6 (2026-12-26): input is fed through a bounded OSC scanner
+  that stops passing content beyond the 349,544-byte OSC 52 ceiling, so the
+  `vte` parser never buffers oversized or unterminated OSC strings; a
+  truncated OSC is ignored instead of dispatched. Added 2 MB unterminated,
+  oversized OSC 52 and split-OSC unit tests.
+- ✅ Audit fix #7 (2026-12-26): each UI event drains at most 16 queued PTY
+  chunks and schedules one follow-up wake when output remains, keeping input,
+  redraws and close responsive under a continuous output flood. Added a tab
+  drain batch unit test.
+- ✅ Audit fix #8 (2026-12-26): PTY input writes go through a bounded queue
+  and per-tab writer thread; the UI only enqueues. A cloned input handle
+  leaves session resize and child polling unchanged. Added cloned-input
+  roundtrip coverage and an input-queue unit test.
+- ✅ Audit fix #9 (2026-12-26): standard CSI actions run only without a
+  private marker; `? h/l/c`, `! p` and `* y` remain explicitly handled, so
+  xterm private probes no longer alter pen or screen state. Added
+  `private-csi-ignored.vtt` fixture/snapshot.
+- ✅ Audit fix #10 (2026-12-26): `ED 3` clears the selection through
+  `set_selection`, marking the screen damaged so stale selection highlights
+  are repainted. Added an interaction test.
+- ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
+  reporting is off, wheel events on the alternate screen send Up/Down cursor
+  keys (respecting application cursor mode) instead of being dropped; the
+  primary screen still scrolls scrollback and reporting apps still receive
+  wheel events. Added wheel-step and cursor-key unit tests and a live Windows
+  alternate-screen key probe.
+- ✅ Cross-platform CI cleanup (2026-12-26): fixture loading normalizes
+  Windows CRLF checkout line endings, the Unix `au-pty` code has unused
+  imports/dead helpers resolved, and session drop no longer blocks on macOS
+  ttydrain while a pty master is held by a reader thread, so clippy and tests
+  pass on all three CI OSes.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and

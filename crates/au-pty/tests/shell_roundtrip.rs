@@ -69,9 +69,11 @@ fn interactive_shell_roundtrip() {
     // Resizing while the shell runs must reach the pty.
     session.resize(PtySize::new(30, 100)).expect("resize");
 
-    // Ask the shell to exit with a distinctive code and verify it made it
-    // through the pty and back as the child's exit status.
-    session.write_all(b"exit 7\r\n").expect("write to shell");
+    // Ask the shell to exit with a distinctive code through a cloned input
+    // handle (the path the UI writer thread uses).
+    let mut input = session.clone_input().expect("clone pty input");
+    std::io::Write::write_all(&mut input, b"exit 7\r\n").expect("write to shell");
+    std::io::Write::flush(&mut input).expect("flush pty input");
     let status = wait_for_exit(&mut session, TIMEOUT);
     assert_eq!(status.code(), Some(7), "unexpected exit status: {status:?}");
 }

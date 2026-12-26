@@ -52,9 +52,12 @@ impl ExitStatus {
 /// Dropping the session kills the whole process tree and closes every
 /// handle.
 pub struct Session {
-    child: Child,
+    // Fields drop after `Session::drop` kills the child. Close the pty
+    // handles before reaping: on macOS a killed session leader can block in
+    // ttydrain while a master handle remains open.
     writer: PtyWriter,
     reader: Option<PtyReader>,
+    child: Child,
 }
 
 impl Session {
@@ -87,6 +90,16 @@ impl Session {
     /// Returns an error if the pty has been closed.
     pub fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         self.writer.write_all(data)
+    }
+
+    /// Clones the input pipe for a dedicated background writer thread.
+    ///
+    /// # Errors
+    /// Returns an error if the pty input handle cannot be duplicated.
+    pub fn clone_input(&self) -> io::Result<PtyInput> {
+        Ok(PtyInput {
+            inner: self.writer.inner.clone_input()?,
+        })
     }
 
     /// Informs the terminal and the child of a new window size.
@@ -135,6 +148,21 @@ impl PtyWriter {
 }
 
 impl Write for PtyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A cloned input pipe that can be owned by a background writer thread.
+pub struct PtyInput {
+    inner: crate::platform::PipeWriter,
+}
+
+impl Write for PtyInput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.inner.write(buf)
     }

@@ -5,11 +5,11 @@
 //! may only perform async-signal-safe work before `exec`, so all strings are
 //! prepared beforehand and nothing allocates in that branch.
 
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use nix::errno::Errno;
@@ -58,7 +58,28 @@ impl Write for Writer {
     }
 }
 
+/// Write-only duplicate of the pty input pipe for a background writer.
+pub(crate) struct PipeWriter {
+    pipe: File,
+}
+
+impl Write for PipeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pipe.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pipe.flush()
+    }
+}
+
 impl Writer {
+    pub(crate) fn clone_input(&self) -> io::Result<PipeWriter> {
+        Ok(PipeWriter {
+            pipe: self.pipe.try_clone()?,
+        })
+    }
+
     pub(crate) fn resize(&mut self, size: PtySize) -> io::Result<()> {
         let winsize = Winsize {
             ws_row: size.rows,
@@ -127,11 +148,20 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if !self.reaped {
-            // Reap the child so no zombie is left behind; SIGKILL guarantees
-            // this returns promptly.
-            let _ = self.kill();
-            let _ = waitpid(self.pid, None);
+        if self.reaped {
+            return;
+        }
+        let _ = self.kill();
+        if let Ok(WaitStatus::StillAlive) = waitpid(self.pid, Some(WaitPidFlag::WNOHANG)) {
+            // On macOS a killed session leader can stay in ttydrain until its
+            // pty master closes or is drained. Reap it in the background so
+            // dropping a session never blocks.
+            let pid = self.pid;
+            let _ = std::thread::Builder::new()
+                .name("au-pty-reaper".into())
+                .spawn(move || {
+                    let _ = waitpid(pid, None);
+                });
         }
     }
 }
@@ -203,7 +233,7 @@ fn os_cstring(text: &OsStr) -> io::Result<CString> {
     CString::new(text.as_bytes()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("argument contains a nul byte: {:?}", OsString::from(text)),
+            format!("argument contains a nul byte: {}", text.display()),
         )
     })
 }

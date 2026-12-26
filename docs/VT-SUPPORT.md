@@ -105,13 +105,16 @@ colon form `4:2` for double underline.
 | 52 | Clipboard | supported with policy (`clipboard.osc52 = deny|allow|ask`, default deny; `--allow-osc52` forces allow); `ask` prompts via the window title (`y`/`Enter` allow, `n`/`Escape` deny); `c` maps to `CLIPBOARD`, `p`/`s` map to X11 `PRIMARY` (system clipboard fallback on other hosts), `q` unsupported; `?` queries answered, empty data clears; payload bounded (256 KiB decoded, 64 pending requests) |
 | 4, 5, 10, 11, 12 | Color set/query | unsupported |
 
+OSC input is buffered up to the largest accepted OSC 52 payload plus framing
+(349,544 bytes); bytes beyond that are discarded until the terminator.
+
 ## Printing
 
 | Feature | Status |
 |---|---|
 | ASCII | supported |
 | Wide characters (CJK) | supported (wide cells are kept as intact pairs) |
-| Combining marks | supported (attached to the preceding cell) |
+| Combining marks | supported (attached to the preceding cell; extra cluster data capped at 64 bytes, excess marks dropped) |
 | Grapheme clusters (emoji ZWJ sequences, flags, skin tones, variation selectors, combining marks) | supported (segmented with `unicode-segmentation`; one cell per cluster; color emoji render via an RGBA atlas; clusters split across reads are rejoined) |
 | Grapheme cluster rendering | partial (each cluster is shaped as one run; complex multi-glyph clusters render their primary glyph) |
 | DEC Special Graphics (line drawing) | supported |
@@ -122,6 +125,7 @@ colon form `4:2` for double underline.
 | Feature | Status |
 |---|---|
 | Primary screen reflow (soft-wrapped lines) | supported |
+| Pending wrap at the right margin | supported (preserved across reflow) |
 | Scrollback reflow | supported (rows move between screen and history) |
 | Cursor anchoring when shrinking | supported for content above the cursor |
 | Alternate screen | partial (clamped/expanded; apps redraw after the resize) |
@@ -131,7 +135,7 @@ colon form `4:2` for double underline.
 
 | Feature | Status |
 |---|---|
-| Scrollback view | supported (wheel when mouse reporting is off; `PageUp`/`PageDown` page, `Shift`+arrows line, `Shift+Home`/`Shift+End` top/bottom; live cursor hidden while scrolled; input or new output snaps to the live bottom; alternate screen has no scrollback view) |
+| Scrollback view | supported (wheel when mouse reporting is off; `PageUp`/`PageDown` page, `Shift`+arrows line, `Shift+Home`/`Shift+End` top/bottom; live cursor hidden while scrolled; input or new output snaps to the live bottom; alternate screen has no scrollback and wheel sends Up/Down cursor keys to the app when mouse reporting is off) |
 | Selection | supported (drag linear; double-click whitespace-delimited word/URL; triple-click line; `Shift`+click extends; wide glyphs widen to include both halves; selected text trims trailing spaces and joins soft-wrapped rows) |
 | Copy | supported (`Ctrl+Shift+C`, `Ctrl+Insert`, `Cmd+C` on macOS; system clipboard via `arboard`) |
 | Paste | supported (`Ctrl+Shift+V`, `Shift+Insert`, `Cmd+V`; wrapped in bracketed paste markers when mode 2004 is set) |

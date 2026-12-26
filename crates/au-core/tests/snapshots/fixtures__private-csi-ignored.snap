@@ -1,0 +1,11 @@
+---
+source: crates/au-core/tests/fixtures.rs
+expression: dump
+---
+ABC
+
+cursor: 0;3
+0,0: fg=idx1 bg=default 
+0,1: fg=idx1 bg=default 
+0,2: fg=idx1 bg=default 
+scrollback: 0

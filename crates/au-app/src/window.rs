@@ -3,18 +3,20 @@
 //!
 //! All methods here are platform-neutral but use winit types for window and
 //! input events; the event loop in `lib.rs` routes events by window id. A
-//! tab's output receiver is declared before its session so dropping the tab
-//! unblocks the reader thread before the pseudoconsole closes.
+//! tab's input queue and output receiver are declared before its session so
+//! dropping the tab stops the writer and unblocks the reader before the
+//! pseudoconsole closes.
 
 use std::cmp::Ordering;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use au_core::{ClipboardRequest, MouseMode, Terminal};
-use au_input::{KeyModes, MouseAction, MouseButton, MouseEvent};
-use au_pty::{ExitStatus, PtySize, Session};
+use au_input::{Key, KeyModes, Modifiers, MouseAction, MouseButton, MouseEvent, NamedKey};
+use au_pty::{ExitStatus, PtyInput, PtySize, Session};
 use au_render::{Preedit, Renderer};
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseScrollDelta};
 use winit::keyboard::ModifiersState;
@@ -28,6 +30,95 @@ const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
 /// Maximum delay between two clicks on the same cell for a double/triple click.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Maximum queued pty chunks fed into a terminal per UI event batch.
+const MAX_DRAIN_CHUNKS: usize = 16;
+
+/// Converts wheel input into an up/down direction and whole lines to move.
+// Coordinates are pixel counts below the window size and line counts from
+// the OS, so truncation to whole lines is intentional.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn wheel_step(
+    delta: MouseScrollDelta,
+    cell_height: u32,
+    scroll_accum: &mut f64,
+    wheel_lines: usize,
+) -> Option<(bool, usize)> {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => {
+            if y == 0.0 {
+                return None;
+            }
+            let notches = (y.abs().ceil().max(1.0) as usize).max(1);
+            Some((y > 0.0, notches.saturating_mul(wheel_lines)))
+        }
+        MouseScrollDelta::PixelDelta(position) => {
+            let cell_height = f64::from(cell_height.max(1));
+            *scroll_accum += position.y / cell_height;
+            let whole = scroll_accum.trunc();
+            if whole == 0.0 {
+                return None;
+            }
+            *scroll_accum -= whole;
+            Some((whole > 0.0, (whole.abs() as usize).max(1)))
+        }
+    }
+}
+
+/// Encodes cursor keys for alternate-screen wheel scrolling.
+fn alternate_scroll_keys(up: bool, lines: usize, modes: KeyModes) -> Vec<u8> {
+    let key = Key::Named(if up {
+        NamedKey::ArrowUp
+    } else {
+        NamedKey::ArrowDown
+    });
+    let mut bytes = Vec::new();
+    for _ in 0..lines {
+        au_input::encode_key(key, Modifiers::default(), modes, &mut bytes);
+    }
+    bytes
+}
+
+/// Bounded queue of input chunks waiting for the background pty writer.
+const INPUT_QUEUE_CAPACITY: usize = 64;
+
+/// Starts a background writer thread owning `input`; the UI only enqueues.
+pub(crate) fn spawn_input_writer(mut input: PtyInput) -> std::io::Result<Sender<Vec<u8>>> {
+    let (tx, rx) = bounded::<Vec<u8>>(INPUT_QUEUE_CAPACITY);
+    std::thread::Builder::new()
+        .name("au-pty-writer".into())
+        .spawn(move || {
+            while let Ok(chunk) = rx.recv() {
+                if let Err(err) = input.write_all(&chunk) {
+                    tracing::debug!(%err, "pty write failed");
+                    break;
+                }
+            }
+        })?;
+    Ok(tx)
+}
+
+fn enqueue_input(input: &Sender<Vec<u8>>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    match input.try_send(bytes.to_vec()) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            tracing::debug!(len = bytes.len(), "pty input queue full; dropping input");
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            tracing::debug!(
+                len = bytes.len(),
+                "pty input writer stopped; dropping input"
+            );
+        }
+    }
+}
 
 /// Window title shown while the `ask` clipboard policy waits for an answer.
 pub(crate) const CLIPBOARD_PROMPT_TITLE: &str =
@@ -50,6 +141,8 @@ struct ClickState {
 pub(crate) struct Tab {
     /// Session identifier used to route pty output events.
     pub(crate) id: SessionId,
+    /// Bounded queue feeding the background pty writer.
+    pub(crate) input: Option<Sender<Vec<u8>>>,
     /// Shell output channel. Declared before `session` so it drops first
     /// when the tab closes, unblocking a reader parked on a full channel.
     pub(crate) output: Option<Receiver<Vec<u8>>>,
@@ -69,10 +162,12 @@ impl Tab {
         id: SessionId,
         terminal: Terminal,
         output: Receiver<Vec<u8>>,
+        input: Sender<Vec<u8>>,
         session: Session,
     ) -> Self {
         Self {
             id,
+            input: Some(input),
             output: Some(output),
             session: Some(session),
             pending_exit: None,
@@ -82,14 +177,15 @@ impl Tab {
         }
     }
 
-    /// Writes bytes to the shell, returning whether a session was present.
+    /// Enqueues bytes for the shell, returning whether a session was present.
     pub(crate) fn write(&mut self, bytes: &[u8]) -> bool {
-        if let Some(session) = &mut self.session {
-            let _ = session.write_all(bytes);
-            true
-        } else {
-            false
+        if self.session.is_none() {
+            return false;
         }
+        if let Some(input) = &self.input {
+            enqueue_input(input, bytes);
+        }
+        true
     }
 
     /// Sends queued terminal responses (cursor position, device attributes,
@@ -98,47 +194,50 @@ impl Tab {
         if self.terminal.responses().is_empty() {
             return;
         }
-        let (terminal, session) = (&mut self.terminal, &mut self.session);
-        if let Some(session) = session {
-            let _ = session.write_all(terminal.responses());
+        let (terminal, input) = (&mut self.terminal, &self.input);
+        if let Some(input) = input {
+            enqueue_input(input, terminal.responses());
         }
         terminal.clear_responses();
     }
 
-    /// Drains queued pty output into this tab's terminal and answers any
-    /// terminal queries. Returns whether output arrived and whether the pty
-    /// channel disconnected.
-    pub(crate) fn drain_pending(&mut self) -> (bool, bool) {
+    /// Drains up to [`MAX_DRAIN_CHUNKS`] queued pty chunks into this tab's
+    /// terminal and answers any terminal queries. Returns whether output
+    /// arrived, whether the pty channel disconnected, and whether more output
+    /// remains queued.
+    pub(crate) fn drain_pending(&mut self) -> (bool, bool, bool) {
         let mut changed = false;
         let mut disconnected = false;
         let Self {
             output,
-            session,
+            input,
             terminal,
             ..
         } = self;
-        if let Some(output) = output {
-            loop {
-                match output.try_recv() {
-                    Ok(chunk) => {
-                        changed = true;
-                        terminal.advance(&chunk);
-                        if !terminal.responses().is_empty() {
-                            if let Some(session) = session {
-                                let _ = session.write_all(terminal.responses());
-                            }
-                            terminal.clear_responses();
+        let Some(output) = output else {
+            return (false, false, false);
+        };
+        for _ in 0..MAX_DRAIN_CHUNKS {
+            match output.try_recv() {
+                Ok(chunk) => {
+                    changed = true;
+                    terminal.advance(&chunk);
+                    if !terminal.responses().is_empty() {
+                        if let Some(input) = input.as_ref() {
+                            enqueue_input(input, terminal.responses());
                         }
+                        terminal.clear_responses();
                     }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
                 }
             }
         }
-        (changed, disconnected)
+        let has_more = !disconnected && !output.is_empty();
+        (changed, disconnected, has_more)
     }
 
     /// Short label shown in the tab bar.
@@ -511,35 +610,28 @@ impl WindowState {
         }
     }
 
-    /// Maps wheel input to scrollback scrolling when mouse reporting is off.
-    // Coordinates are pixel counts below the window size and line counts from
-    // the OS, so truncation to whole lines is intentional.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
+    /// Maps wheel input to scrollback scrolling on the primary screen.
     fn scroll_wheel(&mut self, delta: MouseScrollDelta, wheel_lines: usize) {
-        let (up, lines) = match delta {
-            MouseScrollDelta::LineDelta(_, y) => {
-                if y == 0.0 {
-                    return;
-                }
-                let notches = (y.abs().ceil().max(1.0) as usize).max(1);
-                (y > 0.0, notches.saturating_mul(wheel_lines))
-            }
-            MouseScrollDelta::PixelDelta(position) => {
-                let cell_height = f64::from(self.renderer.cell_size().1.max(1));
-                self.scroll_accum += position.y / cell_height;
-                let whole = self.scroll_accum.trunc();
-                if whole == 0.0 {
-                    return;
-                }
-                self.scroll_accum -= whole;
-                (whole > 0.0, (whole.abs() as usize).max(1))
-            }
+        let cell_height = self.renderer.cell_size().1;
+        if let Some((up, lines)) =
+            wheel_step(delta, cell_height, &mut self.scroll_accum, wheel_lines)
+        {
+            self.scroll_lines(up, lines);
+        }
+    }
+
+    /// Sends wheel motion to the alternate-screen application as cursor keys.
+    fn alternate_scroll(&mut self, delta: MouseScrollDelta, wheel_lines: usize) {
+        let cell_height = self.renderer.cell_size().1;
+        let Some((up, lines)) = wheel_step(delta, cell_height, &mut self.scroll_accum, wheel_lines)
+        else {
+            return;
         };
-        self.scroll_lines(up, lines);
+        let modes = KeyModes::from_modes(self.active_tab().terminal.screen().modes());
+        let bytes = alternate_scroll_keys(up, lines, modes);
+        if !bytes.is_empty() {
+            self.write_input(&bytes);
+        }
     }
 
     /// Active tab index under the pointer, when it is over the tab bar.
@@ -850,13 +942,18 @@ impl WindowState {
         }
     }
 
-    /// Routes wheel input to mouse reporting or scrollback scrolling.
+    /// Routes wheel input to mouse reporting, alternate-screen scrolling, or
+    /// primary scrollback scrolling.
     pub(crate) fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta, wheel_lines: usize) {
         if self.tab_under_pointer().is_some() {
             return;
         }
         if !self.mouse_reporting() {
-            self.scroll_wheel(delta, wheel_lines);
+            if self.active_tab().terminal.is_alternate_screen() {
+                self.alternate_scroll(delta, wheel_lines);
+            } else {
+                self.scroll_wheel(delta, wheel_lines);
+            }
             return;
         }
         let button = match delta {
@@ -980,8 +1077,48 @@ pub(crate) fn active_after_close(active: usize, removed: usize, remaining: usize
 #[cfg(test)]
 mod tests {
     use au_core::Terminal;
+    use au_input::KeyModes;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::MouseScrollDelta;
 
-    use super::{CLIPBOARD_PROMPT_TITLE, SessionId, Tab, active_after_close, cycle_tab_index};
+    use super::{
+        CLIPBOARD_PROMPT_TITLE, MAX_DRAIN_CHUNKS, SessionId, Tab, active_after_close,
+        alternate_scroll_keys, cycle_tab_index, enqueue_input, wheel_step,
+    };
+
+    #[test]
+    fn wheel_steps_scale_line_and_pixel_deltas() {
+        let mut accum = 0.0;
+        assert_eq!(
+            wheel_step(MouseScrollDelta::LineDelta(0.0, 1.0), 20, &mut accum, 3),
+            Some((true, 3))
+        );
+        assert_eq!(
+            wheel_step(MouseScrollDelta::LineDelta(0.0, -1.0), 20, &mut accum, 3),
+            Some((false, 3))
+        );
+        assert_eq!(
+            wheel_step(MouseScrollDelta::LineDelta(0.0, 0.0), 20, &mut accum, 3),
+            None
+        );
+        let half = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 10.0));
+        let full = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 15.0));
+        assert_eq!(wheel_step(half, 20, &mut accum, 3), None);
+        assert_eq!(wheel_step(full, 20, &mut accum, 3), Some((true, 1)));
+        assert!((accum - 0.25).abs() < f64::EPSILON);
+        let down = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -30.0));
+        assert_eq!(wheel_step(down, 20, &mut accum, 3), Some((false, 1)));
+        assert!((accum + 0.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn alternate_scroll_keys_respect_app_cursor_mode_and_direction() {
+        let normal = KeyModes { app_cursor: false };
+        let app = KeyModes { app_cursor: true };
+        assert_eq!(alternate_scroll_keys(true, 2, normal), b"\x1b[A\x1b[A");
+        assert_eq!(alternate_scroll_keys(false, 3, app), b"\x1bOB\x1bOB\x1bOB");
+        assert_eq!(alternate_scroll_keys(true, 0, normal), b"");
+    }
 
     fn idle_tab(title: &str) -> Tab {
         let mut terminal = Terminal::new(20, 3, 10);
@@ -990,6 +1127,7 @@ mod tests {
         }
         Tab {
             id: SessionId(1),
+            input: None,
             output: None,
             session: None,
             pending_exit: None,
@@ -1038,6 +1176,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(2);
         let mut tab = Tab {
             id: SessionId(2),
+            input: None,
             output: Some(rx),
             session: None,
             pending_exit: None,
@@ -1047,10 +1186,47 @@ mod tests {
         };
         let other = idle_tab("");
         tx.send(b"hello".to_vec()).expect("send output");
-        assert_eq!(tab.drain_pending(), (true, false));
+        assert_eq!(tab.drain_pending(), (true, false, false));
         assert!(tab.terminal.screen().dump().contains("hello"));
         assert!(!other.terminal.screen().dump().contains("hello"));
         drop(tx);
-        assert_eq!(tab.drain_pending(), (false, true));
+        assert_eq!(tab.drain_pending(), (false, true, false));
+    }
+
+    #[test]
+    fn tab_drain_bounds_batches_and_reports_more() {
+        let (tx, rx) = crossbeam_channel::bounded(MAX_DRAIN_CHUNKS + 2);
+        let mut tab = Tab {
+            id: SessionId(3),
+            input: None,
+            output: Some(rx),
+            session: None,
+            pending_exit: None,
+            exit_title: None,
+            terminal: Terminal::new(64, 2, 10),
+            pending_osc52: None,
+        };
+        for _ in 0..MAX_DRAIN_CHUNKS + 2 {
+            tx.send(b"a".to_vec()).expect("send output");
+        }
+        assert_eq!(tab.drain_pending(), (true, false, true));
+        assert_eq!(
+            tab.terminal.screen().cursor().col,
+            u16::try_from(MAX_DRAIN_CHUNKS).expect("chunk limit fits")
+        );
+        assert_eq!(tab.drain_pending(), (true, false, false));
+        assert_eq!(
+            tab.terminal.screen().cursor().col,
+            u16::try_from(MAX_DRAIN_CHUNKS + 2).expect("count fits")
+        );
+    }
+
+    #[test]
+    fn input_queue_drops_excess_without_blocking() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        enqueue_input(&tx, b"a");
+        enqueue_input(&tx, b"bb");
+        assert_eq!(rx.try_recv(), Ok(b"a".to_vec()));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -31,5 +31,5 @@ pub(crate) mod platform;
 pub(crate) mod platform;
 
 pub use command::{ShellCommand, default_shell};
-pub use pty::{Child, ExitStatus, PtyReader, PtySize, Session};
+pub use pty::{Child, ExitStatus, PtyInput, PtyReader, PtySize, Session};
 pub use reader::{DEFAULT_CAPACITY, spawn_reader, spawn_reader_notifying};

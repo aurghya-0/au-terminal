@@ -32,6 +32,27 @@ const MAX_HYPERLINK_ID: usize = 256;
 /// Pending OSC 52 requests kept between frames; excess requests are dropped.
 const MAX_PENDING_CLIPBOARD_REQUESTS: usize = 64;
 
+/// Bound on buffered OSC bytes: enough for the largest accepted OSC 52.
+const OSC_BUFFER_BYTES: usize = MAX_CLIPBOARD_BASE64 + 16;
+
+/// Byte-level tracking of OSC strings so the vte parser's internal buffer
+/// never receives more than [`OSC_BUFFER_BYTES`] content bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OscScan {
+    #[default]
+    Normal,
+    /// Last fed byte was ESC; a leading `]` starts an OSC.
+    Escape,
+    /// Inside an OSC string; payload bytes buffered so far.
+    OscString(usize),
+    /// OSC payload exceeded [`OSC_BUFFER_BYTES`]; drop bytes until its end.
+    Discarding,
+}
+
+fn is_osc_terminator(byte: u8) -> bool {
+    matches!(byte, 0x07 | 0x18 | 0x1a | 0x1b)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhichScreen {
     Primary,
@@ -42,6 +63,10 @@ enum WhichScreen {
 /// responses (cursor position reports, device attributes) for the pty.
 pub struct Terminal {
     parser: vte::Parser,
+    osc_scan: OscScan,
+    /// True once the scanner dropped bytes of an oversized OSC; its dispatch
+    /// is ignored so a truncated prefix cannot pass for the full string.
+    osc_truncated: bool,
     primary: Screen,
     alternate: Screen,
     active: WhichScreen,
@@ -71,6 +96,8 @@ impl Terminal {
     pub fn new(cols: u16, rows: u16, scrollback_limit: usize) -> Self {
         Self {
             parser: vte::Parser::new(),
+            osc_scan: OscScan::Normal,
+            osc_truncated: false,
             primary: Screen::new(cols, rows),
             alternate: Screen::new(cols, rows),
             active: WhichScreen::Primary,
@@ -96,13 +123,93 @@ impl Terminal {
     /// New output snaps the scrollback view to the live bottom.
     pub fn advance(&mut self, bytes: &[u8]) {
         let mut parser = std::mem::replace(&mut self.parser, vte::Parser::new());
-        parser.advance(self, bytes);
+        self.feed_parser(&mut parser, bytes);
         self.parser = parser;
         // Show trailing printable text immediately; clusters split across
         // reads are rejoined by the screen's continuation handling.
         self.flush_pending();
         if !bytes.is_empty() {
             self.scroll_to_bottom();
+        }
+    }
+
+    /// Feeds parser input in bounded pieces, dropping OSC payload beyond
+    /// [`OSC_BUFFER_BYTES`] until its terminator so vte's buffer stays bounded.
+    fn feed_parser(&mut self, parser: &mut vte::Parser, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match self.osc_scan {
+                OscScan::Normal => {
+                    let Some(escape) = bytes.iter().position(|&byte| byte == 0x1b) else {
+                        parser.advance(self, bytes);
+                        break;
+                    };
+                    if escape > 0 {
+                        parser.advance(self, &bytes[..escape]);
+                        bytes = &bytes[escape..];
+                        continue;
+                    }
+                    if bytes.len() >= 2 && bytes[1] == b']' {
+                        parser.advance(self, &bytes[..2]);
+                        self.osc_scan = OscScan::OscString(0);
+                        bytes = &bytes[2..];
+                    } else {
+                        parser.advance(self, &bytes[..1]);
+                        self.osc_scan = OscScan::Escape;
+                        bytes = &bytes[1..];
+                    }
+                }
+                OscScan::Escape => {
+                    if bytes[0] == b']' {
+                        parser.advance(self, &bytes[..1]);
+                        self.osc_scan = OscScan::OscString(0);
+                        bytes = &bytes[1..];
+                    } else {
+                        self.osc_scan = OscScan::Normal;
+                    }
+                }
+                OscScan::OscString(len) => {
+                    let terminator = bytes
+                        .iter()
+                        .position(|&byte| is_osc_terminator(byte))
+                        .unwrap_or(bytes.len());
+                    let room = OSC_BUFFER_BYTES.saturating_sub(len);
+                    let take = terminator.min(room);
+                    if take > 0 {
+                        parser.advance(self, &bytes[..take]);
+                        bytes = &bytes[take..];
+                    }
+                    if take < terminator {
+                        self.osc_truncated = true;
+                        self.osc_scan = OscScan::Discarding;
+                    } else if bytes.is_empty() {
+                        self.osc_scan = OscScan::OscString(len + take);
+                        break;
+                    } else {
+                        let terminator = bytes[0];
+                        parser.advance(self, &bytes[..1]);
+                        self.osc_scan = if terminator == 0x1b {
+                            OscScan::Escape
+                        } else {
+                            OscScan::Normal
+                        };
+                        bytes = &bytes[1..];
+                    }
+                }
+                OscScan::Discarding => {
+                    let Some(terminator) = bytes.iter().position(|&byte| is_osc_terminator(byte))
+                    else {
+                        break;
+                    };
+                    let byte = bytes[terminator];
+                    parser.advance(self, &bytes[terminator..=terminator]);
+                    self.osc_scan = if byte == 0x1b {
+                        OscScan::Escape
+                    } else {
+                        OscScan::Normal
+                    };
+                    bytes = &bytes[terminator + 1..];
+                }
+            }
         }
     }
 
@@ -368,11 +475,13 @@ impl Terminal {
         let old_cols = usize::from(self.primary.cols());
         let cursor_index = self.scrollback.len() + usize::from(self.primary.cursor().row);
         let cursor_col = usize::from(self.primary.cursor().col);
+        let cursor_pending = self.primary.wrap_pending();
 
         // All rows, oldest first: scrollback, then the screen.
         let mut all: Vec<Row> = (0..self.scrollback.len())
             .filter_map(|index| self.scrollback.line(index).cloned())
             .collect();
+        self.scrollback.clear();
         all.extend(self.primary.to_rows());
 
         // Trailing blank rows below the cursor would push real content into
@@ -385,7 +494,7 @@ impl Terminal {
 
         let width = usize::from(cols);
         let mut rewrapped: Vec<Row> = Vec::with_capacity(all.len());
-        let mut new_cursor = (0usize, 0usize);
+        let mut new_cursor = (0usize, 0usize, false);
         let mut index = 0;
         while index < all.len() {
             let start = index;
@@ -401,11 +510,19 @@ impl Terminal {
             }
             let cursor_offset = (start..=index)
                 .contains(&cursor_index)
-                .then(|| (cursor_index - start) * old_cols + cursor_col)
+                .then(|| {
+                    (cursor_index - start) * old_cols + cursor_col + usize::from(cursor_pending)
+                })
                 .map(|offset| offset.min(line.len()));
 
-            // Trailing blanks are padding, not content.
-            while line.last().is_some_and(Cell::is_blank) {
+            // Trailing blanks are padding, not content, but cells up to a
+            // pending-wrap cursor keep the space it just filled.
+            let keep = if cursor_pending {
+                cursor_offset.unwrap_or(0)
+            } else {
+                0
+            };
+            while line.len() > keep && line.last().is_some_and(Cell::is_blank) {
                 line.pop();
             }
 
@@ -418,7 +535,7 @@ impl Terminal {
         // Keep the last `rows` rows on screen; older ones return to
         // scrollback. Shrinking therefore never hides the cursor.
         let screen_rows = usize::from(rows);
-        let mut cursor_row = new_cursor.0;
+        let (mut cursor_row, cursor_col, cursor_wrap_pending) = new_cursor;
         if rewrapped.len() > screen_rows {
             let excess = rewrapped.len() - screen_rows;
             let drained: Vec<Row> = rewrapped.drain(..excess).collect();
@@ -431,9 +548,15 @@ impl Terminal {
             rewrapped.push(Row::new(vec![Cell::default(); width], false));
         }
         let cursor_row = u16::try_from(cursor_row.min(screen_rows - 1)).unwrap_or(0);
-        let cursor_col = u16::try_from(new_cursor.1).unwrap_or(0);
-        self.primary
-            .set_content(cols, rows, rewrapped, cursor_row, cursor_col);
+        let cursor_col = u16::try_from(cursor_col).unwrap_or(0);
+        self.primary.set_content(
+            cols,
+            rows,
+            rewrapped,
+            cursor_row,
+            cursor_col,
+            cursor_wrap_pending,
+        );
     }
 
     fn active(&self) -> &Screen {
@@ -450,12 +573,12 @@ impl Terminal {
         }
     }
 
-    /// Moves a row that scrolled off the primary screen into scrollback.
-    fn after_scroll(&mut self, scrolled: Option<Row>) {
-        if let Some(row) = scrolled
-            && self.active == WhichScreen::Primary
-        {
-            self.push_scrollback(row);
+    /// Moves rows that scrolled off the primary screen into scrollback.
+    fn after_scroll(&mut self, scrolled: impl IntoIterator<Item = Row>) {
+        if self.active == WhichScreen::Primary {
+            for row in scrolled {
+                self.push_scrollback(row);
+            }
         }
     }
 
@@ -718,9 +841,11 @@ impl Terminal {
                         // Colon form: parameters live in subparams.
                         apply_extended_color(&group[1..], target);
                     } else {
-                        // Semicolon form: parameters are separate groups.
+                        // Semicolon form: parameters are separate groups, and
+                        // at most `5;n` or `2;r;g;b` belong to this color.
                         let rest: Vec<u16> = groups[index + 1..]
                             .iter()
+                            .take(4)
                             .filter_map(|group| group.first().copied())
                             .collect();
                         index += apply_extended_color(&rest, target);
@@ -812,6 +937,18 @@ impl Terminal {
             modes.mouse = MouseMode::Off;
         }
     }
+
+    /// Handles private CSI sequences with explicit meaning here.
+    fn csi_private(&mut self, private: u8, action: char, values: &[&[u16]]) {
+        match (private, action) {
+            (b'?', 'h') => self.set_modes(values, true, Some(b'?')),
+            (b'?', 'l') => self.set_modes(values, false, Some(b'?')),
+            (b'?', 'c') => self.responses.extend_from_slice(b"\x1b[?6c"),
+            (b'!', 'p') => self.soft_reset(),
+            (b'*', 'y') => self.report_checksum(values),
+            _ => {}
+        }
+    }
 }
 
 /// Resets SGR attributes, colors and underline style while keeping the
@@ -861,18 +998,18 @@ fn underline_style(group: &[u16]) -> Underline {
 ///
 /// Never splits a wide character: if only one column is left before a
 /// two-column glyph, the row is padded and the glyph starts the next one.
-/// Returns the new position of the cell at index `cursor` (or of the end
-/// position when `cursor` is at/past the line length).
+/// Returns the new position `(row, col, wrap_pending)` of the cell at index
+/// `cursor` (or of the end position when `cursor` is at/past the line length).
 fn layout_line(
     rows: &mut Vec<Row>,
     line: &[Cell],
     width: usize,
     cursor: Option<usize>,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     let mut cursor_pos = None;
     if line.is_empty() {
         rows.push(Row::new(vec![Cell::default(); width], false));
-        return cursor.map(|_| (rows.len() - 1, 0));
+        return cursor.map(|_| (rows.len() - 1, 0, false));
     }
 
     // A wide character cannot fit in a one-column terminal; degrade it to
@@ -902,7 +1039,7 @@ fn layout_line(
             rows.push(Row::new(std::mem::take(&mut current), true));
         }
         if cursor == Some(index) {
-            cursor_pos = Some((rows.len(), current.len()));
+            cursor_pos = Some((rows.len(), current.len(), false));
         }
         current.push(cell.clone());
         if current.len() == width {
@@ -916,9 +1053,9 @@ fn layout_line(
         // One past the last cell is a valid cursor position; when the row is
         // full the cursor stays on its last column (pending wrap).
         cursor_pos = Some(if current.is_empty() {
-            (rows.len() - 1, width - 1)
+            (rows.len() - 1, width - 1, true)
         } else {
-            (rows.len(), current.len())
+            (rows.len(), current.len(), false)
         });
     }
 
@@ -980,6 +1117,10 @@ impl Perform for Terminal {
         // Xterm treats a missing or zero count as 1 for movement commands.
         let count = |index: usize| -> u16 { nth(index, 1).max(1) };
 
+        if let Some(private) = private {
+            self.csi_private(private, action, &values);
+            return;
+        }
         match action {
             'A' => self.active_mut().move_up(count(0)),
             'B' | 'e' => self.active_mut().move_down(count(0)),
@@ -1023,7 +1164,7 @@ impl Perform for Terminal {
             'J' => {
                 if self.active_mut().erase_display(raw(0)) {
                     self.scrollback.clear();
-                    self.selection = None;
+                    self.set_selection(None);
                     self.scroll_offset = 0;
                 }
             }
@@ -1048,8 +1189,8 @@ impl Perform for Terminal {
                 self.active_mut().set_scroll_region(top, bottom);
             }
             'm' => self.sgr(params),
-            'h' => self.set_modes(&values, true, private),
-            'l' => self.set_modes(&values, false, private),
+            'h' => self.set_modes(&values, true, None),
+            'l' => self.set_modes(&values, false, None),
             's' => self.active_mut().save_cursor(),
             'u' => self.active_mut().restore_cursor(),
             'g' => match raw(0) {
@@ -1057,12 +1198,8 @@ impl Perform for Terminal {
                 _ => self.active_mut().clear_tab_stop(),
             },
             'n' => self.device_status(raw(0)),
-            'p' if private == Some(b'!') => self.soft_reset(),
-            'y' if private == Some(b'*') => self.report_checksum(&values),
-            'c' if private.is_none() || private == Some(b'?') => {
-                self.responses.extend_from_slice(b"\x1b[?6c");
-            }
-            't' if private.is_none() => self.window_op(&values),
+            'c' => self.responses.extend_from_slice(b"\x1b[?6c"),
+            't' => self.window_op(&values),
             _ => {}
         }
     }
@@ -1096,6 +1233,9 @@ impl Perform for Terminal {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if std::mem::take(&mut self.osc_truncated) {
+            return;
+        }
         self.flush_pending();
         let Some((kind, rest)) = params.split_first() else {
             return;
@@ -1266,6 +1406,52 @@ mod tests {
         assert_eq!(terminal.title(), "my title");
         assert_eq!(terminal.icon_title(), "my title");
         assert_eq!(terminal.cwd(), Some("file://host/tmp"));
+    }
+
+    #[test]
+    fn osc_split_across_chunks_and_st_terminator_work() {
+        let mut terminal = Terminal::new(10, 2, 10);
+        terminal.advance(b"\x1b");
+        terminal.advance(b"]0;split title\x1b");
+        assert_eq!(terminal.title(), "split title");
+        terminal.advance(b"\\");
+        terminal.advance(b"tail");
+        assert_eq!(terminal.title(), "split title");
+        assert!(terminal.screen().dump().contains("tail"));
+        terminal.advance(b"\x1b]7;file://host/tmp\x07");
+        assert_eq!(terminal.cwd(), Some("file://host/tmp"));
+    }
+
+    #[test]
+    fn unterminated_oversized_osc_is_bounded() {
+        let mut terminal = Terminal::new(10, 2, 0);
+        terminal.advance(b"\x1b]0;");
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..32 {
+            terminal.advance(&chunk);
+        }
+        assert_eq!(terminal.title(), "");
+        terminal.advance(b"\x07");
+        assert_eq!(terminal.title(), "");
+        terminal.advance(b"\x1b]0;after\x07");
+        assert_eq!(terminal.title(), "after");
+    }
+
+    #[test]
+    fn oversized_osc_52_is_dropped_not_truncated() {
+        let mut terminal = Terminal::new(10, 2, 0);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\x1b]52;cccccccccccc;");
+        let payload =
+            crate::clipboard::encode_base64(&vec![b'x'; crate::clipboard::MAX_CLIPBOARD_BYTES]);
+        assert_eq!(payload.len(), crate::clipboard::MAX_CLIPBOARD_BASE64);
+        stream.extend_from_slice(payload.as_bytes());
+        stream.push(b'A');
+        stream.push(0x07);
+        terminal.advance(&stream);
+        assert_eq!(terminal.clipboard_requests(), []);
+        terminal.advance(b"\x1b]2;ok\x07");
+        assert_eq!(terminal.title(), "ok");
     }
 
     #[test]
@@ -1440,6 +1626,21 @@ mod tests {
         let screen = terminal.screen();
         assert_eq!(screen.cell(0, 3).text(), "d\u{301}");
         assert_eq!(screen.cursor().col, 3);
+    }
+
+    #[test]
+    fn combining_marks_stay_bounded() {
+        let mut terminal = Terminal::new(4, 1, 0);
+        terminal.advance("e".as_bytes());
+        for _ in 0..100 {
+            terminal.advance("\u{301}".as_bytes());
+        }
+        let cell = terminal.screen().cell(0, 0);
+        assert_eq!(
+            cell.extra.as_ref().map_or(0, |extra| extra.len()),
+            crate::cell::MAX_EXTRA_BYTES
+        );
+        assert_eq!(cell.text().len(), "e".len() + crate::cell::MAX_EXTRA_BYTES);
     }
 
     #[test]

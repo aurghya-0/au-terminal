@@ -263,6 +263,11 @@ impl Screen {
         self.cursor
     }
 
+    /// Whether the next printable character wraps to the next row first.
+    pub(crate) fn wrap_pending(&self) -> bool {
+        self.wrap_pending
+    }
+
     /// Active modes.
     pub fn modes(&self) -> &Modes {
         &self.modes
@@ -349,7 +354,7 @@ impl Screen {
 
     /// Replaces the whole content after a reflow. `content` must have
     /// exactly `rows` entries of `cols` cells each; margins reset and the
-    /// pending-wrap state is dropped.
+    /// cursor's pending-wrap state is restored from `wrap_pending`.
     pub(crate) fn set_content(
         &mut self,
         cols: u16,
@@ -357,6 +362,7 @@ impl Screen {
         content: Vec<Row>,
         cursor_row: u16,
         cursor_col: u16,
+        wrap_pending: bool,
     ) {
         self.cols = cols;
         self.rows = rows;
@@ -372,7 +378,7 @@ impl Screen {
         };
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
-        self.wrap_pending = false;
+        self.wrap_pending = wrap_pending;
         self.tabs = default_tabs(cols);
         self.damage_rows = vec![true; usize::from(rows)];
         self.damage_full = true;
@@ -800,6 +806,12 @@ impl Screen {
         if !(zero_width || continuation_start || continuation_context) {
             return false;
         }
+        let prev_extra_len = prev.extra.as_ref().map_or(0, |extra| extra.len());
+        let budget = crate::cell::MAX_EXTRA_BYTES.saturating_sub(prev_extra_len);
+        let text = crate::cell::extra_prefix(text, budget);
+        if text.is_empty() {
+            return true;
+        }
         let prev_text = prev.text();
         let mut joined = String::with_capacity(prev_text.len() + text.len());
         joined.push_str(&prev_text);
@@ -866,7 +878,9 @@ impl Screen {
         let old_row = self.cursor.row;
         self.wrap_pending = false;
         let scrolled = if self.cursor.row == self.scroll_bottom {
-            self.scroll_up(1)
+            let mut leaving = None;
+            self.scroll_up_into(1, |row| leaving = Some(row));
+            leaving
         } else {
             if self.cursor.row + 1 < self.rows {
                 self.cursor.row += 1;
@@ -891,26 +905,32 @@ impl Screen {
 
     // ---- scrolling -------------------------------------------------------
 
-    /// Scrolls the region up by `n` lines. Returns the row that left the
-    /// screen when the region covers the whole screen (candidate for
-    /// scrollback).
-    pub(crate) fn scroll_up(&mut self, n: u16) -> Option<Row> {
+    /// Scrolls the region up by `n` lines. Returns the rows that left the
+    /// screen, oldest first, when the region covers the whole screen
+    /// (candidates for scrollback).
+    pub(crate) fn scroll_up(&mut self, n: u16) -> Vec<Row> {
+        let mut leaving = Vec::new();
+        self.scroll_up_into(n, |row| leaving.push(row));
+        leaving
+    }
+
+    /// Scrolls up by `n` lines, handing each leaving row to `emit` without
+    /// allocating when the row is not needed.
+    fn scroll_up_into(&mut self, n: u16, mut emit: impl FnMut(Row)) {
         let region = self.scroll_bottom - self.scroll_top + 1;
         let n = n.max(1).min(region);
         let cols = usize::from(self.cols);
         let top = usize::from(self.scroll_top);
         let bottom = usize::from(self.scroll_bottom);
         let full = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows;
-        let leaving = if full {
-            Some(Row {
-                cells: self.cells[top * cols..(top + 1) * cols].to_vec(),
-                wrapped: self.wrapped[top],
-            })
-        } else {
-            None
-        };
         let blank = self.blank();
         for _ in 0..n {
+            if full {
+                emit(Row {
+                    cells: self.cells[top * cols..(top + 1) * cols].to_vec(),
+                    wrapped: self.wrapped[top],
+                });
+            }
             self.cells[top * cols..(bottom + 1) * cols].rotate_left(cols);
             self.wrapped[top..=bottom].rotate_left(1);
             self.cells[bottom * cols..(bottom + 1) * cols].fill(blank.clone());
@@ -919,7 +939,6 @@ impl Screen {
         for row in top..=bottom {
             self.touch(u16::try_from(row).unwrap_or(u16::MAX));
         }
-        leaving
     }
 
     /// Scrolls the region down by `n` lines.

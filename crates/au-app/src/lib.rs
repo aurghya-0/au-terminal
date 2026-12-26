@@ -26,7 +26,9 @@ use au_pty::{
 use au_render::Renderer;
 use clipboard::{Clipboard, ClipboardSelection, PRIMARY_SELECTION, selection_for_target};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use window::{SessionId, Tab, WindowState, active_after_close, cycle_tab_index};
+use window::{
+    SessionId, Tab, WindowState, active_after_close, cycle_tab_index, spawn_input_writer,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -253,13 +255,14 @@ impl App {
         let size = PtySize::new(rows, cols);
         let mut session = Session::spawn(size, &shell_command(&self.config))?;
         let reader = session.take_reader().expect("fresh session has a reader");
+        let input = spawn_input_writer(session.clone_input()?)?;
         let proxy = self.proxy.clone();
         let (output, _thread) = spawn_reader_notifying(reader, DEFAULT_CAPACITY, move || {
             // Wakes the event loop; a full proxy queue just delays the wake.
             let _ = proxy.send_event(UserEvent::PtyOutput(id));
         });
         let terminal = Terminal::new(cols, rows, self.config.general.scrollback);
-        Ok(Tab::new(id, terminal, output, session))
+        Ok(Tab::new(id, terminal, output, input, session))
     }
 
     /// Creates one window with its first tab and inserts it into the app.
@@ -306,11 +309,11 @@ impl App {
         let Some((window_id, tab_index)) = self.find_session(id) else {
             return;
         };
-        let (changed, disconnected) = self
+        let (changed, disconnected, has_more) = self
             .windows
             .get_mut(&window_id)
             .and_then(|ws| ws.tabs.get_mut(tab_index))
-            .map_or((false, false), Tab::drain_pending);
+            .map_or((false, false, false), Tab::drain_pending);
         if changed {
             self.handle_clipboard_requests(window_id, tab_index);
             if let Some(ws) = self.windows.get_mut(&window_id) {
@@ -331,6 +334,7 @@ impl App {
                 .and_then(|ws| ws.tabs.get_mut(tab_index))
             {
                 tab.output = None;
+                tab.input = None;
                 if let Some(status) = tab.pending_exit.take() {
                     tab.exit_title = Some(shell_exit_title(status));
                     exited = true;
@@ -342,6 +346,9 @@ impl App {
                     ws.request_redraw();
                 }
             }
+        }
+        if has_more {
+            let _ = self.proxy.send_event(UserEvent::PtyOutput(id));
         }
     }
 
@@ -710,6 +717,7 @@ impl App {
                     .and_then(|session| session.child().try_wait().ok().flatten());
                 if let Some(status) = status {
                     tab.session = None;
+                    tab.input = None;
                     changed = true;
                     if tab.output.is_none() {
                         tab.exit_title = Some(shell_exit_title(status));
