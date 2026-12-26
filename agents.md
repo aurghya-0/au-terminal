@@ -122,6 +122,7 @@ au-core → nothing platform-specific
 
 ## 10. Commit & PR practice
 
+- Commit after every code change; leave no completed code change uncommitted.
 - Small, focused commits: `feat:`, `fix:`, `perf:`, `test:`, `docs:`, `refactor:`, `chore:`.
 - One logical change per commit; tests with the behavior.
 - PR description: what changed, why, which OSes verified, and links to fixtures.
