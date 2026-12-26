@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use au_core::{ClipboardRequest, MouseMode, Terminal};
-use au_input::{KeyModes, MouseAction, MouseButton, MouseEvent};
+use au_input::{Key, KeyModes, Modifiers, MouseAction, MouseButton, MouseEvent, NamedKey};
 use au_pty::{ExitStatus, PtyInput, PtySize, Session};
 use au_render::{Preedit, Renderer};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
@@ -33,6 +33,55 @@ const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Maximum queued pty chunks fed into a terminal per UI event batch.
 const MAX_DRAIN_CHUNKS: usize = 16;
+
+/// Converts wheel input into an up/down direction and whole lines to move.
+// Coordinates are pixel counts below the window size and line counts from
+// the OS, so truncation to whole lines is intentional.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn wheel_step(
+    delta: MouseScrollDelta,
+    cell_height: u32,
+    scroll_accum: &mut f64,
+    wheel_lines: usize,
+) -> Option<(bool, usize)> {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => {
+            if y == 0.0 {
+                return None;
+            }
+            let notches = (y.abs().ceil().max(1.0) as usize).max(1);
+            Some((y > 0.0, notches.saturating_mul(wheel_lines)))
+        }
+        MouseScrollDelta::PixelDelta(position) => {
+            let cell_height = f64::from(cell_height.max(1));
+            *scroll_accum += position.y / cell_height;
+            let whole = scroll_accum.trunc();
+            if whole == 0.0 {
+                return None;
+            }
+            *scroll_accum -= whole;
+            Some((whole > 0.0, (whole.abs() as usize).max(1)))
+        }
+    }
+}
+
+/// Encodes cursor keys for alternate-screen wheel scrolling.
+fn alternate_scroll_keys(up: bool, lines: usize, modes: KeyModes) -> Vec<u8> {
+    let key = Key::Named(if up {
+        NamedKey::ArrowUp
+    } else {
+        NamedKey::ArrowDown
+    });
+    let mut bytes = Vec::new();
+    for _ in 0..lines {
+        au_input::encode_key(key, Modifiers::default(), modes, &mut bytes);
+    }
+    bytes
+}
 
 /// Bounded queue of input chunks waiting for the background pty writer.
 const INPUT_QUEUE_CAPACITY: usize = 64;
@@ -561,35 +610,28 @@ impl WindowState {
         }
     }
 
-    /// Maps wheel input to scrollback scrolling when mouse reporting is off.
-    // Coordinates are pixel counts below the window size and line counts from
-    // the OS, so truncation to whole lines is intentional.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
+    /// Maps wheel input to scrollback scrolling on the primary screen.
     fn scroll_wheel(&mut self, delta: MouseScrollDelta, wheel_lines: usize) {
-        let (up, lines) = match delta {
-            MouseScrollDelta::LineDelta(_, y) => {
-                if y == 0.0 {
-                    return;
-                }
-                let notches = (y.abs().ceil().max(1.0) as usize).max(1);
-                (y > 0.0, notches.saturating_mul(wheel_lines))
-            }
-            MouseScrollDelta::PixelDelta(position) => {
-                let cell_height = f64::from(self.renderer.cell_size().1.max(1));
-                self.scroll_accum += position.y / cell_height;
-                let whole = self.scroll_accum.trunc();
-                if whole == 0.0 {
-                    return;
-                }
-                self.scroll_accum -= whole;
-                (whole > 0.0, (whole.abs() as usize).max(1))
-            }
+        let cell_height = self.renderer.cell_size().1;
+        if let Some((up, lines)) =
+            wheel_step(delta, cell_height, &mut self.scroll_accum, wheel_lines)
+        {
+            self.scroll_lines(up, lines);
+        }
+    }
+
+    /// Sends wheel motion to the alternate-screen application as cursor keys.
+    fn alternate_scroll(&mut self, delta: MouseScrollDelta, wheel_lines: usize) {
+        let cell_height = self.renderer.cell_size().1;
+        let Some((up, lines)) = wheel_step(delta, cell_height, &mut self.scroll_accum, wheel_lines)
+        else {
+            return;
         };
-        self.scroll_lines(up, lines);
+        let modes = KeyModes::from_modes(self.active_tab().terminal.screen().modes());
+        let bytes = alternate_scroll_keys(up, lines, modes);
+        if !bytes.is_empty() {
+            self.write_input(&bytes);
+        }
     }
 
     /// Active tab index under the pointer, when it is over the tab bar.
@@ -900,13 +942,18 @@ impl WindowState {
         }
     }
 
-    /// Routes wheel input to mouse reporting or scrollback scrolling.
+    /// Routes wheel input to mouse reporting, alternate-screen scrolling, or
+    /// primary scrollback scrolling.
     pub(crate) fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta, wheel_lines: usize) {
         if self.tab_under_pointer().is_some() {
             return;
         }
         if !self.mouse_reporting() {
-            self.scroll_wheel(delta, wheel_lines);
+            if self.active_tab().terminal.is_alternate_screen() {
+                self.alternate_scroll(delta, wheel_lines);
+            } else {
+                self.scroll_wheel(delta, wheel_lines);
+            }
             return;
         }
         let button = match delta {
@@ -1030,11 +1077,48 @@ pub(crate) fn active_after_close(active: usize, removed: usize, remaining: usize
 #[cfg(test)]
 mod tests {
     use au_core::Terminal;
+    use au_input::KeyModes;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::MouseScrollDelta;
 
     use super::{
         CLIPBOARD_PROMPT_TITLE, MAX_DRAIN_CHUNKS, SessionId, Tab, active_after_close,
-        cycle_tab_index, enqueue_input,
+        alternate_scroll_keys, cycle_tab_index, enqueue_input, wheel_step,
     };
+
+    #[test]
+    fn wheel_steps_scale_line_and_pixel_deltas() {
+        let mut accum = 0.0;
+        assert_eq!(
+            wheel_step(MouseScrollDelta::LineDelta(0.0, 1.0), 20, &mut accum, 3),
+            Some((true, 3))
+        );
+        assert_eq!(
+            wheel_step(MouseScrollDelta::LineDelta(0.0, -1.0), 20, &mut accum, 3),
+            Some((false, 3))
+        );
+        assert_eq!(
+            wheel_step(MouseScrollDelta::LineDelta(0.0, 0.0), 20, &mut accum, 3),
+            None
+        );
+        let half = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 10.0));
+        let full = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 15.0));
+        assert_eq!(wheel_step(half, 20, &mut accum, 3), None);
+        assert_eq!(wheel_step(full, 20, &mut accum, 3), Some((true, 1)));
+        assert!((accum - 0.25).abs() < f64::EPSILON);
+        let down = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -30.0));
+        assert_eq!(wheel_step(down, 20, &mut accum, 3), Some((false, 1)));
+        assert!((accum + 0.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn alternate_scroll_keys_respect_app_cursor_mode_and_direction() {
+        let normal = KeyModes { app_cursor: false };
+        let app = KeyModes { app_cursor: true };
+        assert_eq!(alternate_scroll_keys(true, 2, normal), b"\x1b[A\x1b[A");
+        assert_eq!(alternate_scroll_keys(false, 3, app), b"\x1bOB\x1bOB\x1bOB");
+        assert_eq!(alternate_scroll_keys(true, 0, normal), b"");
+    }
 
     fn idle_tab(title: &str) -> Tab {
         let mut terminal = Terminal::new(20, 3, 10);

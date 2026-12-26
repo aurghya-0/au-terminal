@@ -135,7 +135,7 @@ OSC input is buffered up to the largest accepted OSC 52 payload plus framing
 
 | Feature | Status |
 |---|---|
-| Scrollback view | supported (wheel when mouse reporting is off; `PageUp`/`PageDown` page, `Shift`+arrows line, `Shift+Home`/`Shift+End` top/bottom; live cursor hidden while scrolled; input or new output snaps to the live bottom; alternate screen has no scrollback view) |
+| Scrollback view | supported (wheel when mouse reporting is off; `PageUp`/`PageDown` page, `Shift`+arrows line, `Shift+Home`/`Shift+End` top/bottom; live cursor hidden while scrolled; input or new output snaps to the live bottom; alternate screen has no scrollback and wheel sends Up/Down cursor keys to the app when mouse reporting is off) |
 | Selection | supported (drag linear; double-click whitespace-delimited word/URL; triple-click line; `Shift`+click extends; wide glyphs widen to include both halves; selected text trims trailing spaces and joins soft-wrapped rows) |
 | Copy | supported (`Ctrl+Shift+C`, `Ctrl+Insert`, `Cmd+C` on macOS; system clipboard via `arboard`) |
 | Paste | supported (`Ctrl+Shift+V`, `Shift+Insert`, `Cmd+V`; wrapped in bracketed paste markers when mode 2004 is set) |

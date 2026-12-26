@@ -323,6 +323,12 @@ Three phases:
 - ✅ Audit fix #10 (2026-12-26): `ED 3` clears the selection through
   `set_selection`, marking the screen damaged so stale selection highlights
   are repainted. Added an interaction test.
+- ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
+  reporting is off, wheel events on the alternate screen send Up/Down cursor
+  keys (respecting application cursor mode) instead of being dropped; the
+  primary screen still scrolls scrollback and reporting apps still receive
+  wheel events. Added wheel-step and cursor-key unit tests and a live Windows
+  alternate-screen key probe.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and
