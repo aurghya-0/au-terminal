@@ -306,11 +306,11 @@ impl App {
         let Some((window_id, tab_index)) = self.find_session(id) else {
             return;
         };
-        let (changed, disconnected) = self
+        let (changed, disconnected, has_more) = self
             .windows
             .get_mut(&window_id)
             .and_then(|ws| ws.tabs.get_mut(tab_index))
-            .map_or((false, false), Tab::drain_pending);
+            .map_or((false, false, false), Tab::drain_pending);
         if changed {
             self.handle_clipboard_requests(window_id, tab_index);
             if let Some(ws) = self.windows.get_mut(&window_id) {
@@ -342,6 +342,9 @@ impl App {
                     ws.request_redraw();
                 }
             }
+        }
+        if has_more {
+            let _ = self.proxy.send_event(UserEvent::PtyOutput(id));
         }
     }
 

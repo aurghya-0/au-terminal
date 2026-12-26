@@ -308,6 +308,10 @@ Three phases:
   boxed fixed-size OSC buffer sized for the maximum OSC 52 payload, so
   oversized or unterminated OSC strings cannot grow memory. Added a 2 MB
   unterminated-OSC unit test.
+- ✅ Audit fix #7 (2026-12-26): each UI event drains at most 16 queued PTY
+  chunks and schedules one follow-up wake when output remains, keeping input,
+  redraws and close responsive under a continuous output flood. Added a tab
+  drain batch unit test.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and

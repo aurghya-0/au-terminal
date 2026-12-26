@@ -29,6 +29,9 @@ const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 /// Maximum delay between two clicks on the same cell for a double/triple click.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Maximum queued pty chunks fed into a terminal per UI event batch.
+const MAX_DRAIN_CHUNKS: usize = 16;
+
 /// Window title shown while the `ask` clipboard policy waits for an answer.
 pub(crate) const CLIPBOARD_PROMPT_TITLE: &str =
     "au — allow clipboard access? (y = allow, n = deny)";
@@ -105,10 +108,11 @@ impl Tab {
         terminal.clear_responses();
     }
 
-    /// Drains queued pty output into this tab's terminal and answers any
-    /// terminal queries. Returns whether output arrived and whether the pty
-    /// channel disconnected.
-    pub(crate) fn drain_pending(&mut self) -> (bool, bool) {
+    /// Drains up to [`MAX_DRAIN_CHUNKS`] queued pty chunks into this tab's
+    /// terminal and answers any terminal queries. Returns whether output
+    /// arrived, whether the pty channel disconnected, and whether more output
+    /// remains queued.
+    pub(crate) fn drain_pending(&mut self) -> (bool, bool, bool) {
         let mut changed = false;
         let mut disconnected = false;
         let Self {
@@ -117,28 +121,30 @@ impl Tab {
             terminal,
             ..
         } = self;
-        if let Some(output) = output {
-            loop {
-                match output.try_recv() {
-                    Ok(chunk) => {
-                        changed = true;
-                        terminal.advance(&chunk);
-                        if !terminal.responses().is_empty() {
-                            if let Some(session) = session {
-                                let _ = session.write_all(terminal.responses());
-                            }
-                            terminal.clear_responses();
+        let Some(output) = output else {
+            return (false, false, false);
+        };
+        for _ in 0..MAX_DRAIN_CHUNKS {
+            match output.try_recv() {
+                Ok(chunk) => {
+                    changed = true;
+                    terminal.advance(&chunk);
+                    if !terminal.responses().is_empty() {
+                        if let Some(session) = session {
+                            let _ = session.write_all(terminal.responses());
                         }
+                        terminal.clear_responses();
                     }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
                 }
             }
         }
-        (changed, disconnected)
+        let has_more = !disconnected && !output.is_empty();
+        (changed, disconnected, has_more)
     }
 
     /// Short label shown in the tab bar.
@@ -981,7 +987,10 @@ pub(crate) fn active_after_close(active: usize, removed: usize, remaining: usize
 mod tests {
     use au_core::Terminal;
 
-    use super::{CLIPBOARD_PROMPT_TITLE, SessionId, Tab, active_after_close, cycle_tab_index};
+    use super::{
+        CLIPBOARD_PROMPT_TITLE, MAX_DRAIN_CHUNKS, SessionId, Tab, active_after_close,
+        cycle_tab_index,
+    };
 
     fn idle_tab(title: &str) -> Tab {
         let mut terminal = Terminal::new(20, 3, 10);
@@ -1047,10 +1056,37 @@ mod tests {
         };
         let other = idle_tab("");
         tx.send(b"hello".to_vec()).expect("send output");
-        assert_eq!(tab.drain_pending(), (true, false));
+        assert_eq!(tab.drain_pending(), (true, false, false));
         assert!(tab.terminal.screen().dump().contains("hello"));
         assert!(!other.terminal.screen().dump().contains("hello"));
         drop(tx);
-        assert_eq!(tab.drain_pending(), (false, true));
+        assert_eq!(tab.drain_pending(), (false, true, false));
+    }
+
+    #[test]
+    fn tab_drain_bounds_batches_and_reports_more() {
+        let (tx, rx) = crossbeam_channel::bounded(MAX_DRAIN_CHUNKS + 2);
+        let mut tab = Tab {
+            id: SessionId(3),
+            output: Some(rx),
+            session: None,
+            pending_exit: None,
+            exit_title: None,
+            terminal: Terminal::new(64, 2, 10),
+            pending_osc52: None,
+        };
+        for _ in 0..MAX_DRAIN_CHUNKS + 2 {
+            tx.send(b"a".to_vec()).expect("send output");
+        }
+        assert_eq!(tab.drain_pending(), (true, false, true));
+        assert_eq!(
+            tab.terminal.screen().cursor().col,
+            u16::try_from(MAX_DRAIN_CHUNKS).expect("chunk limit fits")
+        );
+        assert_eq!(tab.drain_pending(), (true, false, false));
+        assert_eq!(
+            tab.terminal.screen().cursor().col,
+            u16::try_from(MAX_DRAIN_CHUNKS + 2).expect("count fits")
+        );
     }
 }
