@@ -76,7 +76,8 @@ au-terminal/
 │   ├── VT-SUPPORT.md           # escape-sequence support matrix
 │   ├── PLATFORMS.md            # per-OS notes (ConPTY quirks, IME, Wayland…)
 │   ├── DAILY-DRIVER.md         # manual per-OS daily-driver checklist
-│   └── DECISIONS.md            # ADR-style decision log
+│   ├── DECISIONS.md            # ADR-style decision log
+│   └── audit.md                # whole-repo quality audit (2026-12-26)
 ├── crates/
 │   ├── au/                     # binary crate: CLI, config loading, app bootstrap
 │   ├── au-app/                 # winit integration, multi-window/tab management, event dispatch, clipboard/hyperlink/icon adapters
@@ -89,6 +90,8 @@ au-terminal/
 ├── fuzz/                       # cargo-fuzz target for the au-core parser
 └── .github/workflows/          # CI matrix + nightly parser fuzz run
 ```
+
+Latest whole-repo audit: [docs/audit.md](docs/audit.md).
 
 **Dependency direction** (enforced in review):
 
