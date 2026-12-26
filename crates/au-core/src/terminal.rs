@@ -460,12 +460,12 @@ impl Terminal {
         }
     }
 
-    /// Moves a row that scrolled off the primary screen into scrollback.
-    fn after_scroll(&mut self, scrolled: Option<Row>) {
-        if let Some(row) = scrolled
-            && self.active == WhichScreen::Primary
-        {
-            self.push_scrollback(row);
+    /// Moves rows that scrolled off the primary screen into scrollback.
+    fn after_scroll(&mut self, scrolled: impl IntoIterator<Item = Row>) {
+        if self.active == WhichScreen::Primary {
+            for row in scrolled {
+                self.push_scrollback(row);
+            }
         }
     }
 

@@ -872,7 +872,7 @@ impl Screen {
         let old_row = self.cursor.row;
         self.wrap_pending = false;
         let scrolled = if self.cursor.row == self.scroll_bottom {
-            self.scroll_up(1)
+            self.scroll_up(1).into_iter().next()
         } else {
             if self.cursor.row + 1 < self.rows {
                 self.cursor.row += 1;
@@ -897,26 +897,29 @@ impl Screen {
 
     // ---- scrolling -------------------------------------------------------
 
-    /// Scrolls the region up by `n` lines. Returns the row that left the
-    /// screen when the region covers the whole screen (candidate for
-    /// scrollback).
-    pub(crate) fn scroll_up(&mut self, n: u16) -> Option<Row> {
+    /// Scrolls the region up by `n` lines. Returns the rows that left the
+    /// screen, oldest first, when the region covers the whole screen
+    /// (candidates for scrollback).
+    pub(crate) fn scroll_up(&mut self, n: u16) -> Vec<Row> {
         let region = self.scroll_bottom - self.scroll_top + 1;
         let n = n.max(1).min(region);
         let cols = usize::from(self.cols);
         let top = usize::from(self.scroll_top);
         let bottom = usize::from(self.scroll_bottom);
         let full = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows;
-        let leaving = if full {
-            Some(Row {
-                cells: self.cells[top * cols..(top + 1) * cols].to_vec(),
-                wrapped: self.wrapped[top],
-            })
+        let mut leaving = if full {
+            Vec::with_capacity(usize::from(n))
         } else {
-            None
+            Vec::new()
         };
         let blank = self.blank();
         for _ in 0..n {
+            if full {
+                leaving.push(Row {
+                    cells: self.cells[top * cols..(top + 1) * cols].to_vec(),
+                    wrapped: self.wrapped[top],
+                });
+            }
             self.cells[top * cols..(bottom + 1) * cols].rotate_left(cols);
             self.wrapped[top..=bottom].rotate_left(1);
             self.cells[bottom * cols..(bottom + 1) * cols].fill(blank.clone());

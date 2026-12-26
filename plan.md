@@ -298,6 +298,9 @@ Three phases:
 - ✅ Audit fix #3 (2026-12-26): semicolon truecolor SGR consumes at most its
   own four parameters, so trailing attributes no longer corrupt the color.
   Added `sgr-colors-trailing.vtt` fixture/snapshot.
+- ✅ Audit fix #4 (2026-12-26): multi-line `CSI Ps S` moves every row that
+  leaves the full screen into scrollback instead of dropping all but the
+  first. Added `scroll-up-multi.vtt` fixture/snapshot.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and
