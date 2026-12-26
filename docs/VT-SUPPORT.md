@@ -111,7 +111,7 @@ colon form `4:2` for double underline.
 |---|---|
 | ASCII | supported |
 | Wide characters (CJK) | supported (wide cells are kept as intact pairs) |
-| Combining marks | supported (attached to the preceding cell) |
+| Combining marks | supported (attached to the preceding cell; extra cluster data capped at 64 bytes, excess marks dropped) |
 | Grapheme clusters (emoji ZWJ sequences, flags, skin tones, variation selectors, combining marks) | supported (segmented with `unicode-segmentation`; one cell per cluster; color emoji render via an RGBA atlas; clusters split across reads are rejoined) |
 | Grapheme cluster rendering | partial (each cluster is shaped as one run; complex multi-glyph clusters render their primary glyph) |
 | DEC Special Graphics (line drawing) | supported |

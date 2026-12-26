@@ -301,6 +301,9 @@ Three phases:
 - ✅ Audit fix #4 (2026-12-26): multi-line `CSI Ps S` moves every row that
   leaves the full screen into scrollback instead of dropping all but the
   first. Added `scroll-up-multi.vtt` fixture/snapshot.
+- ✅ Audit fix #5 (2026-12-26): cell grapheme clusters cap stored extra bytes
+  at 64, dropping further marks before they can grow memory or joined strings
+  without bound. Added `combining-cap.vtt` fixture/snapshot and unit test.
 - ◐ Remaining conformance gaps before calling this point complete: close
   feasible unsupported families documented in `docs/VT-SUPPORT.md`
   (left/right margins and margin-aware edits, selective protection and

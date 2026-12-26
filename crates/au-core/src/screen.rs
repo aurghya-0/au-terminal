@@ -806,6 +806,12 @@ impl Screen {
         if !(zero_width || continuation_start || continuation_context) {
             return false;
         }
+        let prev_extra_len = prev.extra.as_ref().map_or(0, |extra| extra.len());
+        let budget = crate::cell::MAX_EXTRA_BYTES.saturating_sub(prev_extra_len);
+        let text = crate::cell::extra_prefix(text, budget);
+        if text.is_empty() {
+            return true;
+        }
         let prev_text = prev.text();
         let mut joined = String::with_capacity(prev_text.len() + text.len());
         joined.push_str(&prev_text);

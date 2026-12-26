@@ -1455,6 +1455,21 @@ mod tests {
     }
 
     #[test]
+    fn combining_marks_stay_bounded() {
+        let mut terminal = Terminal::new(4, 1, 0);
+        terminal.advance("e".as_bytes());
+        for _ in 0..100 {
+            terminal.advance("\u{301}".as_bytes());
+        }
+        let cell = terminal.screen().cell(0, 0);
+        assert_eq!(
+            cell.extra.as_ref().map_or(0, |extra| extra.len()),
+            crate::cell::MAX_EXTRA_BYTES
+        );
+        assert_eq!(cell.text().len(), "e".len() + crate::cell::MAX_EXTRA_BYTES);
+    }
+
+    #[test]
     fn sgr_sets_colors_and_attrs() {
         let mut terminal = Terminal::new(10, 2, 0);
         terminal.advance(b"\x1b[1;4;31;46mX");
