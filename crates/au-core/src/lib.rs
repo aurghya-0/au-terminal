@@ -21,5 +21,5 @@ pub use row::Row;
 pub use screen::{Cursor, Damage, Modes, MouseMode, Screen};
 pub use scrollback::Scrollback;
 pub use selection::{Position, Selection, SelectionKind};
-pub use terminal::{DEFAULT_SCROLLBACK, MAX_OSC_BYTES, Terminal};
+pub use terminal::{MAX_HYPERLINK_URI, MAX_OSC_BYTES, Terminal};
 pub use view::Viewport;

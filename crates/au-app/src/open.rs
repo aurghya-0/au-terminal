@@ -5,12 +5,11 @@
 
 use std::process::Command;
 
-/// Longest hyperlink handed to the OS (kept in sync with `au-core`).
-const MAX_URI_LEN: usize = 2048;
+use au_core::MAX_HYPERLINK_URI;
 
 /// Whether `uri` is a scheme we will open and contains no unsafe characters.
 pub(crate) fn is_safe_uri(uri: &str) -> bool {
-    if uri.is_empty() || uri.len() > MAX_URI_LEN {
+    if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI {
         return false;
     }
     if uri
@@ -91,5 +90,17 @@ mod tests {
             "https://example.com/{}",
             "a".repeat(3000)
         )));
+    }
+
+    #[test]
+    fn uri_length_limit_matches_core_cap() {
+        let prefix = "https://example.com/";
+        let exact = format!(
+            "{prefix}{}",
+            "a".repeat(au_core::MAX_HYPERLINK_URI - prefix.len())
+        );
+        assert_eq!(exact.len(), au_core::MAX_HYPERLINK_URI);
+        assert!(is_safe_uri(&exact));
+        assert!(!is_safe_uri(&format!("{exact}a")));
     }
 }

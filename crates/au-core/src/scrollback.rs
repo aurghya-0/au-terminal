@@ -42,13 +42,11 @@ impl Scrollback {
     }
 
     /// Number of stored lines.
+    // `len` is a bounded-history measurement; callers compare against `limit`,
+    // so an `is_empty` helper has no caller.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.rows.len()
-    }
-
-    /// Whether no lines are stored.
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
     }
 
     /// The configured cap.

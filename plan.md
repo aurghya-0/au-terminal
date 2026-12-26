@@ -349,6 +349,10 @@ Three phases:
   combining cap, bounded OSC, private CSI, ED 3 damage), exported parser cell
   and OSC bounds, assert them in property tests, and make the fuzz target seed
   long unterminated OSC and combining-mark runs.
+- ✅ Audit fix #17 (2026-12-26): removed unused `Selection::is_collapsed`,
+  `Scrollback::is_empty`, `au-core::DEFAULT_SCROLLBACK` and the direct
+  `fontdb` dependency, and made `open.rs` reuse `au_core::MAX_HYPERLINK_URI`
+  with a boundary test.
 - ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
   reporting is off, wheel events on the alternate screen send Up/Down cursor
   keys (respecting application cursor mode) instead of being dropped; the

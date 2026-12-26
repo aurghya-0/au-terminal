@@ -52,11 +52,6 @@ impl Selection {
         self.head
     }
 
-    /// Whether origin and head are the same cell (a plain click with no drag).
-    pub fn is_collapsed(&self) -> bool {
-        self.origin == self.head
-    }
-
     pub(crate) fn set_head(&mut self, head: Position) -> bool {
         if self.head == head {
             return false;

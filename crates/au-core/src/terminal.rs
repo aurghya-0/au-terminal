@@ -16,15 +16,12 @@ use crate::scrollback::Scrollback;
 use crate::selection::{Selection, SelectionKind};
 use crate::view::Viewport;
 
-/// Default scrollback cap: 10k lines.
-pub const DEFAULT_SCROLLBACK: usize = 10_000;
-
 /// Printable bytes buffered before flushing complete grapheme clusters.
 /// Bounds the pending buffer for streams that never send a control byte.
 const MAX_PENDING_BYTES: usize = 256;
 
 /// Longest OSC 8 URI stored on cells; longer links close the current link.
-const MAX_HYPERLINK_URI: usize = 2048;
+pub const MAX_HYPERLINK_URI: usize = 2048;
 
 /// Longest OSC 8 id parameter kept.
 const MAX_HYPERLINK_ID: usize = 256;
