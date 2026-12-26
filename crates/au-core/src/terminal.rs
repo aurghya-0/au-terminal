@@ -35,7 +35,23 @@ const MAX_PENDING_CLIPBOARD_REQUESTS: usize = 64;
 /// Bound on buffered OSC bytes: enough for the largest accepted OSC 52.
 const OSC_BUFFER_BYTES: usize = MAX_CLIPBOARD_BASE64 + 16;
 
-type VtParser = vte::Parser<OSC_BUFFER_BYTES>;
+/// Byte-level tracking of OSC strings so the vte parser's internal buffer
+/// never receives more than [`OSC_BUFFER_BYTES`] content bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OscScan {
+    #[default]
+    Normal,
+    /// Last fed byte was ESC; a leading `]` starts an OSC.
+    Escape,
+    /// Inside an OSC string; payload bytes buffered so far.
+    OscString(usize),
+    /// OSC payload exceeded [`OSC_BUFFER_BYTES`]; drop bytes until its end.
+    Discarding,
+}
+
+fn is_osc_terminator(byte: u8) -> bool {
+    matches!(byte, 0x07 | 0x18 | 0x1a | 0x1b)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhichScreen {
@@ -46,7 +62,8 @@ enum WhichScreen {
 /// A complete terminal: feeds bytes in, tracks screen state, and queues
 /// responses (cursor position reports, device attributes) for the pty.
 pub struct Terminal {
-    parser: Option<Box<VtParser>>,
+    parser: vte::Parser,
+    osc_scan: OscScan,
     primary: Screen,
     alternate: Screen,
     active: WhichScreen,
@@ -75,7 +92,8 @@ impl Terminal {
     /// Creates a terminal of `cols`x`rows` with a bounded scrollback.
     pub fn new(cols: u16, rows: u16, scrollback_limit: usize) -> Self {
         Self {
-            parser: Some(Box::new(VtParser::new_with_size())),
+            parser: vte::Parser::new(),
+            osc_scan: OscScan::Normal,
             primary: Screen::new(cols, rows),
             alternate: Screen::new(cols, rows),
             active: WhichScreen::Primary,
@@ -100,14 +118,93 @@ impl Terminal {
     /// `self`: take it out, drive it with `&mut self`, put it back.
     /// New output snaps the scrollback view to the live bottom.
     pub fn advance(&mut self, bytes: &[u8]) {
-        let mut parser = self.parser.take().expect("vt parser present");
-        parser.advance(self, bytes);
-        self.parser = Some(parser);
+        let mut parser = std::mem::replace(&mut self.parser, vte::Parser::new());
+        self.feed_parser(&mut parser, bytes);
+        self.parser = parser;
         // Show trailing printable text immediately; clusters split across
         // reads are rejoined by the screen's continuation handling.
         self.flush_pending();
         if !bytes.is_empty() {
             self.scroll_to_bottom();
+        }
+    }
+
+    /// Feeds parser input in bounded pieces, dropping OSC payload beyond
+    /// [`OSC_BUFFER_BYTES`] until its terminator so vte's buffer stays bounded.
+    fn feed_parser(&mut self, parser: &mut vte::Parser, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match self.osc_scan {
+                OscScan::Normal => {
+                    let Some(escape) = bytes.iter().position(|&byte| byte == 0x1b) else {
+                        parser.advance(self, bytes);
+                        break;
+                    };
+                    if escape > 0 {
+                        parser.advance(self, &bytes[..escape]);
+                        bytes = &bytes[escape..];
+                        continue;
+                    }
+                    if bytes.len() >= 2 && bytes[1] == b']' {
+                        parser.advance(self, &bytes[..2]);
+                        self.osc_scan = OscScan::OscString(0);
+                        bytes = &bytes[2..];
+                    } else {
+                        parser.advance(self, &bytes[..1]);
+                        self.osc_scan = OscScan::Escape;
+                        bytes = &bytes[1..];
+                    }
+                }
+                OscScan::Escape => {
+                    if bytes[0] == b']' {
+                        parser.advance(self, &bytes[..1]);
+                        self.osc_scan = OscScan::OscString(0);
+                        bytes = &bytes[1..];
+                    } else {
+                        self.osc_scan = OscScan::Normal;
+                    }
+                }
+                OscScan::OscString(len) => {
+                    let terminator = bytes
+                        .iter()
+                        .position(|&byte| is_osc_terminator(byte))
+                        .unwrap_or(bytes.len());
+                    let room = OSC_BUFFER_BYTES.saturating_sub(len);
+                    let take = terminator.min(room);
+                    if take > 0 {
+                        parser.advance(self, &bytes[..take]);
+                        bytes = &bytes[take..];
+                    }
+                    if take < terminator {
+                        self.osc_scan = OscScan::Discarding;
+                    } else if bytes.is_empty() {
+                        self.osc_scan = OscScan::OscString(len + take);
+                        break;
+                    } else {
+                        let terminator = bytes[0];
+                        parser.advance(self, &bytes[..1]);
+                        self.osc_scan = if terminator == 0x1b {
+                            OscScan::Escape
+                        } else {
+                            OscScan::Normal
+                        };
+                        bytes = &bytes[1..];
+                    }
+                }
+                OscScan::Discarding => {
+                    let Some(terminator) = bytes.iter().position(|&byte| is_osc_terminator(byte))
+                    else {
+                        break;
+                    };
+                    let byte = bytes[terminator];
+                    parser.advance(self, &bytes[terminator..=terminator]);
+                    self.osc_scan = if byte == 0x1b {
+                        OscScan::Escape
+                    } else {
+                        OscScan::Normal
+                    };
+                    bytes = &bytes[terminator + 1..];
+                }
+            }
         }
     }
 
@@ -1298,6 +1395,20 @@ mod tests {
     }
 
     #[test]
+    fn osc_split_across_chunks_and_st_terminator_work() {
+        let mut terminal = Terminal::new(10, 2, 10);
+        terminal.advance(b"\x1b");
+        terminal.advance(b"]0;split title\x1b");
+        assert_eq!(terminal.title(), "split title");
+        terminal.advance(b"\\");
+        terminal.advance(b"tail");
+        assert_eq!(terminal.title(), "split title");
+        assert!(terminal.screen().dump().contains("tail"));
+        terminal.advance(b"\x1b]7;file://host/tmp\x07");
+        assert_eq!(terminal.cwd(), Some("file://host/tmp"));
+    }
+
+    #[test]
     fn unterminated_oversized_osc_is_bounded() {
         let mut terminal = Terminal::new(10, 2, 0);
         terminal.advance(b"\x1b]0;");
@@ -1310,6 +1421,8 @@ mod tests {
         assert_ne!(terminal.title(), "");
         assert!(terminal.title().len() <= OSC_BUFFER_BYTES);
         assert!(terminal.title().bytes().all(|byte| byte == b'x'));
+        terminal.advance(b"\x1b]0;after\x07");
+        assert_eq!(terminal.title(), "after");
     }
 
     #[test]

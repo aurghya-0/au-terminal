@@ -304,10 +304,10 @@ Three phases:
 - ✅ Audit fix #5 (2026-12-26): cell grapheme clusters cap stored extra bytes
   at 64, dropping further marks before they can grow memory or joined strings
   without bound. Added `combining-cap.vtt` fixture/snapshot and unit test.
-- ✅ Audit fix #6 (2026-12-26): the `vte` parser now runs without `std` on a
-  boxed fixed-size OSC buffer sized for the maximum OSC 52 payload, so
-  oversized or unterminated OSC strings cannot grow memory. Added a 2 MB
-  unterminated-OSC unit test.
+- ✅ Audit fix #6 (2026-12-26): input is fed through a bounded OSC scanner
+  that stops passing content beyond the 349,544-byte OSC 52 ceiling, so the
+  `vte` parser never buffers oversized or unterminated OSC strings. Added
+  2 MB unterminated-OSC and split-OSC unit tests.
 - ✅ Audit fix #7 (2026-12-26): each UI event drains at most 16 queued PTY
   chunks and schedules one follow-up wake when output remains, keeping input,
   redraws and close responsive under a continuous output flood. Added a tab
