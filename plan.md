@@ -338,6 +338,9 @@ Three phases:
   status when reaped; `kill` is a no-op after reaping so dropping a session
   cannot signal a reused PID, while live sessions still kill their process
   group. Added a Unix integration test.
+- ✅ Audit fix #14 (2026-12-26): `au-text` stops caching `None` glyphs and
+  exposes `clear_cache`; renderer atlas eviction now clears the font glyph and
+  swash caches too, so long sessions stay bounded. Added a cache unit test.
 - ✅ Alternate-screen wheel scrolling (2026-12-26, ADR 0024): when mouse
   reporting is off, wheel events on the alternate screen send Up/Down cursor
   keys (respecting application cursor mode) instead of being dropped; the

@@ -77,7 +77,7 @@ pub struct FontSystem {
     /// Explicit font family override; `None` uses the system monospace family.
     family: Option<String>,
     metrics: Metrics,
-    cache: HashMap<GlyphKey, Option<Glyph>>,
+    cache: HashMap<GlyphKey, Glyph>,
 }
 
 impl FontSystem {
@@ -125,8 +125,7 @@ impl FontSystem {
         }
         self.font_size = font_size;
         self.metrics = measure(&mut self.fonts, font_size, self.family.as_deref());
-        self.cache.clear();
-        self.swash = SwashCache::new();
+        self.clear_cache();
         true
     }
 
@@ -141,8 +140,7 @@ impl FontSystem {
         }
         self.family = family;
         self.metrics = measure(&mut self.fonts, self.font_size, self.family.as_deref());
-        self.cache.clear();
-        self.swash = SwashCache::new();
+        self.clear_cache();
         true
     }
 
@@ -165,10 +163,22 @@ impl FontSystem {
             style,
         };
         if !self.cache.contains_key(&key) {
-            let glyph = self.rasterize(text, style);
+            let glyph = self.rasterize(text, style)?;
             self.cache.insert(key.clone(), glyph);
         }
-        self.cache.get(&key).and_then(Option::as_ref)
+        self.cache.get(&key)
+    }
+
+    /// Drops cached rasterized glyphs and the swash raster cache so atlas
+    /// eviction reclaims their memory too.
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.swash = SwashCache::new();
+    }
+
+    #[cfg(test)]
+    fn cache_len(&self) -> usize {
+        self.cache.len()
     }
 
     fn rasterize(&mut self, text: &str, style: Style) -> Option<Glyph> {
@@ -390,7 +400,9 @@ mod tests {
     fn spaces_and_glyphs_are_cached() {
         let mut fonts = FontSystem::new();
         assert!(fonts.glyph(" ", Style::default()).is_none());
+        assert_eq!(fonts.cache_len(), 0, "missing glyphs must not be cached");
         assert!(fonts.glyph("A", Style::default()).is_some());
+        assert_eq!(fonts.cache_len(), 1);
         assert!(fonts.glyph("A", Style::default()).is_some());
         // Bold is a different cache entry, not necessarily a different glyph.
         let _ = fonts.glyph(
@@ -400,5 +412,8 @@ mod tests {
                 italic: false,
             },
         );
+        assert_eq!(fonts.cache_len(), 2);
+        fonts.clear_cache();
+        assert_eq!(fonts.cache_len(), 0);
     }
 }

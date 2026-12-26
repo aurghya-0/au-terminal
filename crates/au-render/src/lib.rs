@@ -822,6 +822,7 @@ impl Renderer {
     fn evict_glyph_caches(&mut self) {
         self.mask_atlas.reset();
         self.color_atlas.reset();
+        self.fonts.clear_cache();
         self.simple_glyphs = empty_glyph_cache();
         self.cluster_glyphs = empty_glyph_cache();
     }
